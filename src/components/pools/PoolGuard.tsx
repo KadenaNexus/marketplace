@@ -81,7 +81,7 @@ export function RenewPoolButton({ pool: p }: { pool: PoolListing }) {
       // the contract accepts only the current release agent or none (same rule as Manage → Edit)
       const agent = cfgLoading || live.agent === (cfg?.agent ?? "") ? live.agent : "";
       const expiresAt = new Date(Date.now() + DEFAULT_EXPIRY_DAYS * DAY).toISOString();
-      await sendV11("Renewing your pool", () => buildUpdatePoolTx(p.poolId, account.account, account.publicKey, { min: live.min, max: live.max, price: live.price, payWindow: live.payWindow, expiresAt, agent }));
+      await sendV11("Renewing your pool", () => buildUpdatePoolTx(p.poolId, account.account, account.publicKey, { min: live.min, max: live.max, price: live.fixedPrice ?? live.price, payWindow: live.payWindow, expiresAt, agent }));
       toast.success("Renewed for 1 day");
       refresh();
     } catch (e) {

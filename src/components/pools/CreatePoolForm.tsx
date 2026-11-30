@@ -9,11 +9,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useWallet } from "@/hooks/useWallet";
 import { useRefreshV11 } from "@/hooks/useV11";
+import { useChainMarket } from "@/hooks/useChainMarket";
 import { TxUnresolvedError, appChainShortfall, checkPendingTx, isInsufficientFunds, readCoinDetailsLocal, readPendingTx, type PendingTx } from "@/lib/kadena";
 import { useAppChainBalance } from "@/hooks/useAppChainBalance";
 import { useAutoRelease } from "@/hooks/useAutoRelease";
 import { watchedText } from "@/lib/autoReleaseApi";
-import { GAS_V11_CREATE, V11_CHAINS, buildCreatePoolTx, gasKda, newPoolId, poolVault } from "@/lib/v11";
+import { GAS_V11_CREATE, GAS_V11_PRICING, V11_CHAINS, buildCreatePoolTx, gasKda, marketPoolPrice, newPoolId, poolVault } from "@/lib/v11";
 import { sendV11 } from "@/lib/v11ui";
 import { txFinished } from "@/lib/txProgress";
 import { putPoolDetails } from "@/lib/poolsApi";
@@ -41,6 +42,8 @@ const num = (s: string) => { const n = parseFloat(s); return Number.isFinite(n) 
 /** Currencies whose chain this site uses (VITE_V11_CHAINS): a chain-2 currency is offered once chain 2 is on. */
 const CURRENCY_CHOICES = POOL_CURRENCIES.filter((c) => V11_CHAINS.includes(chainForCurrency(c) ?? ""));
 const fmt = (n: number) => String(Number(n.toFixed(6)));
+/** A price as typed in a field: four significant digits (enough for 0.004180 or 0.0000022786). */
+const fmtPrice = (n: number) => String(Number(n.toPrecision(4)));
 /** How often the form asks the chain about a transaction it is still waiting for (after a reload). */
 const PENDING_CHECK_MS = 10000;
 
@@ -61,6 +64,11 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
   const [minTouched, setMinTouched] = useState(false);
   const [maxTouched, setMaxTouched] = useState(false);
   const [price, setPrice] = useState("");
+  // market price (contract revision 4) is the default; a fixed price is a deliberate choice
+  const [priceMode, setPriceMode] = useState<"MARKET" | "FIXED">("MARKET");
+  const [marginPct, setMarginPct] = useState("0");
+  const [limit, setLimit] = useState("");
+  const [limitTouched, setLimitTouched] = useState(false);
   const [currency, setCurrency] = useState<string>("USDT");
   const [networks, setNetworks] = useState<string[]>(["USDT:TRC20"]);
   const [addresses, setAddresses] = useState<Record<string, string>>({});
@@ -139,14 +147,32 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
   const marketRef = useMemo(() => market?.prices?.[stable ? "USD" : currency], [market, stable, currency]);
   const pct = marketRef ? vsMarket(num(price), stable ? "USD" : currency, market) : null;
 
-  const totalN = num(total), minN = num(min), maxN = num(max), priceN = free ? 0 : num(price);
+  // Market price on chain (what a take uses): offered when this chain's contract has it, for this currency
+  const chainMarket = useChainMarket(chain);
+  const onChainMarket = chainMarket.prices[currency];
+  const marketOffered = !free && chainMarket.supported && !!onChainMarket;
+  const floating = marketOffered && priceMode === "MARKET";
+  const marginN = num(marginPct || "0");
+  const marginBps = Math.round((Number.isFinite(marginN) ? marginN : 0) * 100);
+  const floatPrice = floating ? marketPoolPrice(onChainMarket!.price, marginBps) : 0;
+  // the creator's worst price, suggested 20% from today's (sell: lowest; buy: highest) until they edit or clear it
+  useEffect(() => {
+    if (limitTouched || !onChainMarket) return;
+    setLimit(fmtPrice(onChainMarket.price * (side === "SELL" ? 0.8 : 1.2)));
+  }, [onChainMarket, side, limitTouched]);
+  const limitN = limit.trim() ? num(limit) : 0;
+
+  const totalN = num(total), minN = num(min), maxN = num(max), priceN = free ? 0 : floating ? floatPrice : num(price);
   const problems: string[] = [];
   if (!(totalN > 0)) problems.push("Enter the total amount of KDA");
   if (!(minN > 0)) problems.push("Enter the minimum per trade");
   if (!(maxN > 0)) problems.push("Enter the maximum per trade");
   if (minN > 0 && maxN > 0 && minN > maxN) problems.push("The minimum is larger than the maximum");
   if (maxN > 0 && totalN > 0 && maxN > totalN) problems.push("The maximum per trade is larger than the total");
-  if (!free && !(priceN > 0)) problems.push("Enter the price per KDA");
+  if (!free && !floating && !(priceN > 0)) problems.push("Enter the price per KDA");
+  if (floating && !(Number.isFinite(marginN) && Math.abs(marginN) <= 50)) problems.push("The margin must be between -50% and +50%");
+  if (floating && limit.trim() && !(limitN > 0)) problems.push("The limit must be a positive price, or empty for none");
+  if (floating && limitN > 0 && (side === "SELL" ? floatPrice < limitN : floatPrice > limitN)) problems.push(side === "SELL" ? "Your lowest price is above today's market price: nobody could take it" : "Your highest price is below today's market price: nobody could take it");
   if (side === "BUY" && instant) problems.push("A buy offer cannot be paid in a Kadena token; choose USDT or USDC");
   if (stable && networks.length === 0) problems.push("Choose at least one network");
   if (stable && side === "SELL") for (const n of networks) { const p = addressProblem(n, addresses[n] ?? ""); if (p) problems.push(`${n.replace(":", " ")}: ${p}`); }
@@ -165,7 +191,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
     const poolId = newPoolId(chain);
     try {
       const [shortfall, coin] = await Promise.all([
-        appChainShortfall(account.account, side === "SELL" ? totalN : 0, chain, gasKda(GAS_V11_CREATE)),
+        appChainShortfall(account.account, side === "SELL" ? totalN : 0, chain, gasKda(GAS_V11_CREATE + (floating ? GAS_V11_PRICING : 0))),
         readCoinDetailsLocal(account.account, chain),
       ]);
       if (shortfall) { toast.error(shortfall.title, { description: shortfall.description, duration: 20000 }); return; }
@@ -180,6 +206,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
           // the contract wants a currency even for a giveaway (price 0, no token); "FREE" is what the lists show
           price: priceN, currency: free ? "FREE" : currency, token: instant ? token?.module ?? "" : "", payWindow, expiresAt, vault,
           agent: autoOn ? auto.agent : "",
+          pricing: floating ? { mode: "MARKET", marginBps, limit: limitN > 0 ? Math.floor(limitN * 1e12) / 1e12 : 0 } : null,
         }),
         { hold: true },
       );
@@ -308,9 +335,44 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
               )}
             </div>
 
+            {marketOffered && (
+              <div className="space-y-2">
+                <Label>Price</Label>
+                <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="How your offer is priced">
+                  {(["MARKET", "FIXED"] as const).map((m) => (
+                    <button key={m} type="button" role="radio" aria-checked={priceMode === m} onClick={() => setPriceMode(m)}
+                      className={`rounded-xl border p-3 text-left text-sm ${priceMode === m ? "border-primary bg-primary/10" : "border-border"}`}>
+                      <span className="block font-semibold">{m === "MARKET" ? "Market price" : "Fixed price"}</span>
+                      <span className="text-xs text-muted-foreground">{m === "MARKET" ? "Follows the market. Recommended." : "Stays the same when the market moves."}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {floating ? (
+              <div className="space-y-3 rounded-xl border border-primary/40 bg-primary/5 p-3">
+                <div className="space-y-1">
+                  <Label htmlFor="margin">Above or below the market (%)</Label>
+                  <Input id="margin" type="number" inputMode="decimal" step="0.1" min="-50" max="50" value={marginPct} onChange={(e) => setMarginPct(e.target.value)} className="h-12 font-mono text-lg" />
+                  <p className="text-sm">
+                    Market now: <b className="font-mono">{formatFiat(onChainMarket!.price, currency)}</b> {currency} · your price now: <b className="font-mono">{formatFiat(floatPrice, currency)}</b> {currency} per KDA
+                  </p>
+                  <p className="text-xs text-muted-foreground">0 = the market price. Each trade gets the market price at the moment it starts, so a forgotten offer never trades at an old price.</p>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="limit">{side === "SELL" ? "Lowest price you'll sell at" : "Highest price you'll pay"} (optional)</Label>
+                  <Input id="limit" type="number" inputMode="decimal" step="any" min="0" value={limit} onChange={(e) => { setLimit(e.target.value); setLimitTouched(true); }} placeholder="No limit" className="h-12 font-mono" />
+                  <p className="text-xs text-muted-foreground">
+                    {side === "SELL" ? "If the market falls below this, nobody can take your offer until it recovers." : "If the market rises above this, nobody can take your offer until it comes back."} Suggested: 20% from today. Clear it for no limit.
+                  </p>
+                </div>
+              </div>
+            ) : (
             <div className="space-y-2">
-              <Label htmlFor="price">Price per KDA ({currency})</Label>
+              <Label htmlFor="price">{marketOffered ? "Fixed price" : "Price"} per KDA ({currency})</Label>
               <Input id="price" type="number" inputMode="decimal" step="any" min="0" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="0.00" className="h-12 font-mono text-lg" />
+              {marketOffered && <p className="text-xs text-amber-700 dark:text-amber-300">A fixed price does not follow the market. If the market moves and you forget the offer, someone can take it at a price that costs you.</p>}
               {marketRef ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <span className="text-muted-foreground">
@@ -321,6 +383,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
                 </div>
               ) : null}
             </div>
+            )}
 
             {stable && (
               <div className="space-y-3 rounded-xl border border-border p-3">

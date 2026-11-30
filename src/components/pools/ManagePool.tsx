@@ -9,10 +9,11 @@ import { Switch } from "@/components/ui/switch";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useWallet } from "@/hooks/useWallet";
 import { useRefreshV11, useV11Config } from "@/hooks/useV11";
+import { useChainMarket } from "@/hooks/useChainMarket";
 import { useAutoRelease } from "@/hooks/useAutoRelease";
 import { watchedText } from "@/lib/autoReleaseApi";
 import { appChainShortfall, fetchTradeTxs, getTxExplorerUrl } from "@/lib/kadena";
-import { GAS_V11, buildClosePoolTx, buildTopUpTx, buildUpdatePoolTx, buildWithdrawTx, gasKda, poolVault, type Trade } from "@/lib/v11";
+import { GAS_V11, marketPoolPrice, type PoolPricing, buildClosePoolTx, buildTopUpTx, buildUpdatePoolTx, buildWithdrawTx, gasKda, poolVault, type Trade } from "@/lib/v11";
 import { exactPay, sendV11 } from "@/lib/v11ui";
 import { getPoolPayout, putPoolDetails, type PoolListing } from "@/lib/poolsApi";
 import { authProof } from "@/lib/session";
@@ -55,6 +56,9 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
   const [payWindow, setPayWindow] = useState(1800); const [expiryDays, setExpiryDays] = useState(DEFAULT_EXPIRY_DAYS);
   // the expiry is "N days from now": saved only when chosen, or when the pool has none yet (every pool expires now)
   const [expiryTouched, setExpiryTouched] = useState(false);
+  const [priceMode, setPriceMode] = useState<"MARKET" | "FIXED">("FIXED");
+  const [marginPct, setMarginPct] = useState("0");
+  const [limit, setLimit] = useState("");
   const [networks, setNetworks] = useState<string[]>([]);
   const [addresses, setAddresses] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState("");
@@ -63,6 +67,7 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
   const [confirmClose, setConfirmClose] = useState(false);
   const auto = useAutoRelease();
   const { data: cfg, isPlaceholderData: cfgLoading } = useV11Config();
+  const chainMarket = useChainMarket(p?.chain);
 
   const free = !!p && isGiveawayPool(p);
   const instant = !!p && isInstant(p);
@@ -72,7 +77,10 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
   useEffect(() => {
     if (!open || !p) return;
     setTab("trades"); setAmount("");
-    setMin(String(p.min)); setMax(String(p.max)); setPrice(String(p.price)); setPayWindow(p.payWindow);
+    // a market-price pool's `price` is the live one; the field edits the pool's own stored price
+    setMin(String(p.min)); setMax(String(p.max)); setPrice(String(p.fixedPrice ?? p.price)); setPayWindow(p.payWindow);
+    setPriceMode(p.pricing?.mode === "MARKET" ? "MARKET" : "FIXED");
+    setMarginPct(String((p.pricing?.marginBps ?? 0) / 100)); setLimit(p.pricing?.limit ? String(p.pricing.limit) : "");
     setExpiryDays(nearestExpiry(p.expiresAt)); setExpiryTouched(false);
     setNetworks(p.networks); setNotes(p.notes); setAddresses({});
     if (account && stable && p.side === "SELL") {
@@ -94,6 +102,10 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
 
   if (!p) return null;
   const open_ = trades.filter((t) => ACTIVE.has(t.state)).length;
+  const onChainMarket = chainMarket.prices[p.currency];
+  const marketOffered = !free && chainMarket.supported && !!onChainMarket;
+  const marginBps = Math.round((num(marginPct || "0") || 0) * 100);
+  const limitN = limit.trim() ? num(limit) : 0;
   // auto-release: the switch shows when the platform runs its agent and the pool pays on a watched network
   const canAuto = stable && auto.available && networks.some((n) => auto.networks.includes(n));
   // the contract accepts only the current agent or none: an agent the platform no longer uses is dropped on save
@@ -127,15 +139,24 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
   const save = () => run("Save", async () => {
     const mn = num(min), mx = num(max), pr = free ? 0 : num(price);
     if (!(mn > 0) || !(mx > 0) || mn > mx) throw new Error("Check the minimum and maximum");
-    if (!free && !(pr > 0)) throw new Error("Enter the price");
+    const floating = marketOffered && priceMode === "MARKET";
+    if (!free && !floating && !(pr > 0)) throw new Error("Enter the price");
+    if (floating && Math.abs(marginBps) > 5000) throw new Error("The margin must be between -50% and +50%");
+    if (floating && limit.trim() && !(limitN > 0)) throw new Error("The limit must be a positive price, or empty for none");
+    const fixedNow = p.fixedPrice ?? p.price;
+    // the pool's stored price must stay valid (> 0): a market-price pool keeps its last fixed price there
+    const storedPrice = floating ? (pr > 0 ? pr : fixedNow) : pr;
+    const was: PoolPricing = p.pricing ?? { mode: "FIXED", marginBps: 0, limit: 0 };
+    const next: PoolPricing = floating ? { mode: "MARKET", marginBps, limit: limitN > 0 ? Math.floor(limitN * 1e12) / 1e12 : 0 } : { mode: "FIXED", marginBps: 0, limit: 0 };
+    const pricingChanged = marketOffered && (next.mode !== was.mode || next.marginBps !== was.marginBps || next.limit !== was.limit);
     if (stable && p.side === "SELL") for (const n of networks) { const pb = addressProblem(n, addresses[n] ?? ""); if (pb) throw new Error(`${networkLabel(n)}: ${pb}`); }
     if (stable && networks.length === 0) throw new Error("Choose at least one network");
     const newExpiry = expiryTouched || !p.expiresAt || isExpired(p);
-    const changed = mn !== p.min || mx !== p.max || pr !== p.price || payWindow !== p.payWindow || agentToSave !== p.agent || newExpiry;
+    const changed = mn !== p.min || mx !== p.max || storedPrice !== fixedNow || payWindow !== p.payWindow || agentToSave !== p.agent || newExpiry || pricingChanged;
     if (changed) {
       // keep the current expiry unless a new one is chosen (or the pool has none, or it has passed)
       const expiresAt = newExpiry ? new Date(Date.now() + Math.max(1, expiryDays) * 86400000).toISOString() : p.expiresAt!;
-      await sendV11("Updating your pool", () => buildUpdatePoolTx(p.poolId, account!.account, account!.publicKey, { min: mn, max: mx, price: pr, payWindow, expiresAt, agent: agentToSave }));
+      await sendV11("Updating your pool", () => buildUpdatePoolTx(p.poolId, account!.account, account!.publicKey, { min: mn, max: mx, price: storedPrice, payWindow, expiresAt, agent: agentToSave, pricing: pricingChanged ? next : null }));
     }
     if (!free) {
       try {
@@ -232,7 +253,34 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
                 <div className="space-y-1"><Label htmlFor="edit-min">Min per trade</Label><Input id="edit-min" type="number" inputMode="decimal" step="any" value={min} onChange={(e) => setMin(e.target.value)} className="h-11 font-mono" /></div>
                 <div className="space-y-1"><Label htmlFor="edit-max">Max per trade</Label><Input id="edit-max" type="number" inputMode="decimal" step="any" value={max} onChange={(e) => setMax(e.target.value)} className="h-11 font-mono" /></div>
               </div>
-              {!free && (
+              {!free && (<>
+                {marketOffered && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="How this pool is priced">
+                      {(["MARKET", "FIXED"] as const).map((m) => (
+                        <button key={m} type="button" role="radio" aria-checked={priceMode === m} onClick={() => setPriceMode(m)}
+                          className={cn("rounded-xl border p-2.5 text-left text-sm", priceMode === m ? "border-primary bg-primary/10" : "border-border")}>
+                          <span className="block font-semibold">{m === "MARKET" ? "Market price" : "Fixed price"}</span>
+                          <span className="text-xs text-muted-foreground">{m === "MARKET" ? "Follows the market" : "Stays the same"}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {priceMode === "MARKET" && (
+                      <div className="space-y-2 rounded-xl border border-primary/40 bg-primary/5 p-3">
+                        <div className="space-y-1">
+                          <Label htmlFor="edit-margin">Above or below the market (%)</Label>
+                          <Input id="edit-margin" type="number" inputMode="decimal" step="0.1" value={marginPct} onChange={(e) => setMarginPct(e.target.value)} className="h-11 font-mono" />
+                          <p className="text-xs">Market now {formatFiat(onChainMarket!.price, p.currency)} → your price now <b className="font-mono">{formatFiat(marketPoolPrice(onChainMarket!.price, marginBps), p.currency)}</b> {p.currency}</p>
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor="edit-limit">{p.side === "SELL" ? "Lowest price you'll sell at" : "Highest price you'll pay"} (optional)</Label>
+                          <Input id="edit-limit" type="number" inputMode="decimal" step="any" value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="No limit" className="h-11 font-mono" />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {(!marketOffered || priceMode === "FIXED") && (
                 <div className="space-y-1">
                   <Label htmlFor="edit-price">Price per KDA ({p.currency})</Label>
                   <Input id="edit-price" type="number" inputMode="decimal" step="any" value={price} onChange={(e) => setPrice(e.target.value)} className="h-11 font-mono" />
@@ -243,7 +291,8 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
                     </p>
                   )}
                 </div>
-              )}
+                )}
+              </>)}
               {!free && !instant && (
                 <div className="space-y-1">
                   <Label htmlFor="edit-window">Payment window</Label>
