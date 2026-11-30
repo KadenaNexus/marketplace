@@ -103,15 +103,18 @@ What it adds:
 - **Market-price pools:** a pool can follow the market ("market price +1%"). The price is set when a trade starts and
   saved in the trade, so both sides know the exact amount for the whole payment window. `set-pricing` (creator).
 - **The price feed:** the release agent writes the KDA price of each currency on chain (`set-market-price`), at most
-  once every 30 s and by at most 10% per update. A take is refused if the price is older than 5 minutes. Governance can
-  set a price directly (`set-market-price-gov`); the upgrade does that once for every currency.
+  once every 30 s, by at most 10% per update and at most 25% from the hour's starting price, so even a stolen agent key
+  cannot walk a price far quickly. A take is refused if the price is older than 5 minutes. Governance can set a price
+  directly (`set-market-price-gov`); the upgrade does that once for every currency. The server takes its prices from
+  CoinGecko (KDA/USD, ETH/USD, FLUX/USD), never from a DEX pool someone could push, and holds a currency back when
+  Mercatus disagrees by more than 5%. BRO has no outside price, so BRO pools stay fixed-price.
 - **Limits:** the creator can set a worst price (a sell pool never sells below it, a buy pool never pays above it), and
   the taker sends a worst price with the take (the site allows 1%).
-- **Instant swaps:** the buyer's payment is now a maximum; only what is due is transferred.
+- **Instant swaps:** the buyer's payment is now a maximum; only what is due (rounded up, for the seller) is transferred.
 - **Chain 2 gets the agent** (`k:0e9b8dc7…28b3`) so it can feed chain 2's prices. Chain 2 pools are instant swaps,
   which no agent releases.
 
-After deploying, the module hash must be `9fz36og6qD6C2IaZ8ThC0MAeIhOKCLmlI853q4SR0DU` on both chains (revision 3 was
+After deploying, the module hash must be `1p7ryUD6JvYNUF_NaMdpFrno8JurBQYYXdBWU-SvHLg` on both chains (revision 3 was
 `pIbMOO3bUcA-XA0xMpSw0jc0j9x6JrCmQPdJMw49FYg`).
 
 1. **Deploy on chain 1, then chain 2**, like revision 3: paste the whole `upgrade-v11-rev4.pact` in Chainweaver →

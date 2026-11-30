@@ -428,10 +428,10 @@
 (env-sigs [{ "key": tst.KA, "caps": [(free.p2p-escrow-v11.ACCOUNT_AUTH tst.ALICE)] }])
 (free.p2p-escrow-v11.update-offer "o2" 10.0 500.0 2.5 1800 free.p2p-escrow-v11.EPOCH "")
 (env-sigs [{ "key": tst.KB, "caps": [(free.p2p-escrow-v11.ACCOUNT_AUTH tst.BOB), (coin.TRANSFER tst.BOB tst.ALICE 25.000000000004)] }])
-(expect-failure "less than due refused" "at least" (free.p2p-escrow-v11.take-and-settle "r8a" "o2" tst.BOB 10.000000000001 coin 25.000000000001))
-;; revision 4: `pay` is the buyer's maximum; only what is due (rounded) moves
+(expect-failure "less than due refused" "at least" (free.p2p-escrow-v11.take-and-settle "r8a" "o2" tst.BOB 10.000000000001 coin 25.000000000002))
+;; revision 4: `pay` is the buyer's maximum; only what is due (rounded up, for the seller) moves
 (free.p2p-escrow-v11.take-and-settle "r8a" "o2" tst.BOB 10.000000000001 coin 25.000000000004)
-(expect "only the due amount is paid" 25.000000000002 (at "pay-amount" (free.p2p-escrow-v11.get-trade "r8a")))
+(expect "only the due amount is paid, rounded up" 25.000000000003 (at "pay-amount" (free.p2p-escrow-v11.get-trade "r8a")))
 (commit-tx)
 
 ;; ---- R4: a token module that calls back into the escrow cannot reach the money helpers
@@ -883,6 +883,21 @@
 (free.p2p-escrow-v11.set-market-price "USDT" 0.006)
 (env-sigs [{ "key": tst.KB, "caps": [(free.p2p-escrow-v11.ACCOUNT_AUTH tst.BOB)] }])
 (expect-failure "0.00594 is above the buyer's 0.0056" "above this offer's highest price" (free.p2p-escrow-v11.take-offer "mb2" "m2" tst.BOB 10.0))
+(rollback-tx)
+
+(begin-tx "r4 the agent cannot walk a price more than 25% within an hour")
+(env-sigs [{ "key": tst.KE, "caps": [(free.p2p-escrow-v11.ACCOUNT_AUTH tst.AGENT)] }])
+(env-chain-data { "block-time": (time "2026-11-01T10:06:00Z") })
+(free.p2p-escrow-v11.set-market-price "USDT" 0.00605)
+(expect "anchor stays at the hour's start (0.0052)" 0.0052 (at "anchor" (free.p2p-escrow-v11.get-market-price "USDT")))
+(env-chain-data { "block-time": (time "2026-11-01T10:07:00Z") })
+(expect-failure "26% from the hour's anchor, though only 8% in this step" "in an hour" (free.p2p-escrow-v11.set-market-price "USDT" 0.00655))
+(env-chain-data { "block-time": (time "2026-11-01T11:00:01Z") })
+(free.p2p-escrow-v11.set-market-price "USDT" 0.00655)
+(expect "a new hour measures from the last price" 0.00605 (at "anchor" (free.p2p-escrow-v11.get-market-price "USDT")))
+(env-sigs [{ "key": "0000000000000000000000000000000000000000000000000000000000000001", "caps": [] }])
+(free.p2p-escrow-v11.set-market-price-gov "USDT" 0.01)
+(expect "governance resets the anchor" 0.01 (at "anchor" (free.p2p-escrow-v11.get-market-price "USDT")))
 (rollback-tx)
 
 (begin-tx "r4 back to a fixed price")

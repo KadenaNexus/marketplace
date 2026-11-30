@@ -14,7 +14,7 @@ import { TxUnresolvedError, appChainShortfall, checkPendingTx, isInsufficientFun
 import { useAppChainBalance } from "@/hooks/useAppChainBalance";
 import { useAutoRelease } from "@/hooks/useAutoRelease";
 import { watchedText } from "@/lib/autoReleaseApi";
-import { GAS_V11_CREATE, GAS_V11_PRICING, V11_CHAINS, buildCreatePoolTx, gasKda, marketPoolPrice, newPoolId, poolVault } from "@/lib/v11";
+import { GAS_V11_CREATE, GAS_V11_PRICING, PRICE_FRESH_S, V11_CHAINS, buildCreatePoolTx, gasKda, marketPoolPrice, newPoolId, poolVault } from "@/lib/v11";
 import { sendV11 } from "@/lib/v11ui";
 import { txFinished } from "@/lib/txProgress";
 import { putPoolDetails } from "@/lib/poolsApi";
@@ -150,7 +150,8 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
   // Market price on chain (what a take uses): offered when this chain's contract has it, for this currency
   const chainMarket = useChainMarket(chain);
   const onChainMarket = chainMarket.prices[currency];
-  const marketOffered = !free && chainMarket.supported && !!onChainMarket;
+  // offered only with a fresh price on chain (a take would be refused on an older one anyway)
+  const marketOffered = !free && chainMarket.supported && !!onChainMarket && (Date.now() - Date.parse(onChainMarket.at)) / 1000 <= PRICE_FRESH_S;
   const floating = marketOffered && priceMode === "MARKET";
   const marginN = num(marginPct || "0");
   const marginBps = Math.round((Number.isFinite(marginN) ? marginN : 0) * 100);

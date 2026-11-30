@@ -5,7 +5,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createPriceFeed, median, nextPrice, pactDecimal } from "./priceFeed.js";
+import { createPriceFeed, feedCurrencies, median, nextPrice, pactDecimal, referencePrices } from "./priceFeed.js";
 
 const T0 = Date.parse("2026-12-01T10:00:00Z");
 
@@ -17,6 +17,24 @@ test("median and Pact decimals", () => {
   assert.equal(pactDecimal(2), "2.0");
   assert.equal(pactDecimal(0.0000000000001), null, "rounds to zero at 12 places");
   assert.equal(pactDecimal(0.000002278576359), "0.000002278576");
+});
+
+test("reference prices come from CoinGecko only; stale quotes and BRO get none", () => {
+  const sec = (ms) => Math.floor(ms / 1000);
+  const cg = { kadena: { usd: 0.0052, last_updated_at: sec(T0) }, ethereum: { usd: 1600, last_updated_at: sec(T0) }, zelcash: { usd: 0.05, last_updated_at: sec(T0 - 11 * 60000) } };
+  const r = referencePrices(cg, T0);
+  assert.equal(r.USDT, 0.0052); assert.equal(r["kb-USDC"], 0.0052);
+  assert.equal(r["kb-ETH"], 0.0052 / 1600);
+  assert.equal(r.FLUX, undefined, "an 11-minute-old FLUX quote is not used");
+  assert.equal(r.BRO, undefined);
+  assert.deepEqual(feedCurrencies(), { "1": ["USDT", "USDC", "FLUX"], "2": ["kb-USDC", "kb-ETH", "kb-USDT"] }, "BRO has no feed");
+});
+
+test("the feed stays inside the contract's hourly band, or lets the price go stale", () => {
+  const on = { price: 0.0055, atMs: T0, anchor: 0.005, anchorAtMs: T0 - 600000 };
+  assert.equal(nextPrice(on, 0.0063, T0 + 60000), null, "24% band from 0.005: 0.0063 (26%) is outside, nothing is written");
+  assert.equal(nextPrice(on, 0.0059, T0 + 60000), "0.0059", "0.0059 is inside the band and the step");
+  assert.equal(nextPrice({ ...on, anchorAtMs: T0 - 3600000 }, 0.0063, T0 + 60000), "0.005995", "a new hour measures from the price on chain (0.0055); the step is 9%");
 });
 
 test("each write steps at most 9% toward the target, waits for a real move or the refresh", () => {
@@ -55,11 +73,14 @@ test("a round signs one transaction per chain with only the prices that need wri
   };
   const { fetchFn, sent } = fakeNode(chains);
   let t = T0;
-  const market = { prices: { USD: 0.0052, BRO: 0.0000023 }, updatedAt: new Date(T0).toISOString() };
-  const feed = createPriceFeed({ getMarket: async () => market, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
-    currencies: { "1": ["USDT", "BRO"], "2": ["kb-USDC"] }, now: () => t, log: { warn() {} } });
+  const cg = { kadena: { usd: 0.0052, last_updated_at: Math.floor(T0 / 1000) }, zelcash: { usd: 0.05, last_updated_at: Math.floor(T0 / 1000) } };
+  chains["1"].list = ["USDT", "FLUX"];
+  chains["1"].prices = { USDT: { price: 0.005, atMs: T0 - 60000 }, FLUX: { price: 0.104, atMs: T0 - 60000 } };
+  const market = { prices: { USD: 0.0052, FLUX: 0.104 }, updatedAt: new Date(T0).toISOString() };
+  const feed = createPriceFeed({ getMarket: async () => market, getReference: async () => cg, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
+    currencies: { "1": ["USDT", "FLUX"], "2": ["kb-USDC"] }, now: () => t, log: { warn() {} } });
   const r = await feed.round();
-  assert.deepEqual(r["1"], { USDT: "0.0052" }, "BRO did not move: left alone");
+  assert.deepEqual(r["1"], { USDT: "0.0052" }, "FLUX (0.0052 / 0.05 = 0.104) did not move: left alone");
   assert.equal(r["2"], "the contract names another agent");
   assert.equal(sent.length, 1);
   const cmd = JSON.parse(sent[0].body.cmds[0].cmd);
@@ -68,18 +89,27 @@ test("a round signs one transaction per chain with only the prices that need wri
   assert.deepEqual(cmd.signers[0].clist, [{ name: "coin.GAS", args: [] }, { name: "free.p2p-escrow-v11.ACCOUNT_AUTH", args: [agent] }]);
   assert.equal(cmd.meta.chainId, "1");
 
-  // a source that stopped updating (market module keeps its last price): no new readings, so nothing new is pushed
+  // a reference that stopped updating: no readings, so nothing is pushed and the chain price goes stale
   t = T0 + 11 * 60 * 1000;
-  chains["1"].prices.USDT = { price: 0.0052, atMs: T0 };
-  const stale = createPriceFeed({ getMarket: async () => market, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
+  chains["1"].list = ["USDT"];
+  chains["1"].prices = { USDT: { price: 0.0052, atMs: T0 } };
+  const stale = createPriceFeed({ getMarket: async () => market, getReference: async () => cg, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
     currencies: { "1": ["USDT"] }, now: () => t });
   assert.deepEqual(await stale.round(), { "1": "up to date" });
+
+  // the DEX disagrees with the reference by more than 5% (a pushed pool, or a bad quote): that currency is held back
+  t = T0 + 120000;
+  chains["1"].list = ["FLUX"];
+  chains["1"].prices = { FLUX: { price: 0.1, atMs: T0 } };
+  const pushed = createPriceFeed({ getMarket: async () => ({ prices: { FLUX: 0.08 } }), getReference: async () => cg, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
+    currencies: { "1": ["FLUX"] }, now: () => t });
+  assert.match((await pushed.round())["1"], /held back.*FLUX/);
 });
 
 test("before the upgrade, and without an agent key, nothing is sent", async () => {
   const { fetchFn, sent } = fakeNode({});
   const config = { enabled: true, agent: "k:" + "e".repeat(64), publicKey: "e".repeat(64), sign: () => "sig" };
-  const feed = createPriceFeed({ getMarket: async () => ({ prices: { USD: 0.005 }, updatedAt: new Date().toISOString() }), config, fetchFn, apis: ["https://node"], currencies: { "1": ["USDT"] } });
+  const feed = createPriceFeed({ getMarket: async () => null, getReference: async () => ({ kadena: { usd: 0.005, last_updated_at: Math.floor(Date.now() / 1000) } }), config, fetchFn, apis: ["https://node"], currencies: { "1": ["USDT"] } });
   assert.deepEqual(await feed.round(), { "1": "no price feed in the contract yet" });
   const off = createPriceFeed({ getMarket: async () => null, config: { enabled: false }, fetchFn, apis: ["https://node"] });
   assert.deepEqual(await off.round(), { skipped: "no agent key" });

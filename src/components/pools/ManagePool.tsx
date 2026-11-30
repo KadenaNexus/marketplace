@@ -258,7 +258,11 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
                   <div className="space-y-2">
                     <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="How this pool is priced">
                       {(["MARKET", "FIXED"] as const).map((m) => (
-                        <button key={m} type="button" role="radio" aria-checked={priceMode === m} onClick={() => setPriceMode(m)}
+                        <button key={m} type="button" role="radio" aria-checked={priceMode === m} onClick={() => {
+                          setPriceMode(m);
+                          // back to a fixed price from market: start from today's price, not the old stored one
+                          if (m === "FIXED" && p.pricing?.mode === "MARKET" && onChainMarket) setPrice(String(Number(marketPoolPrice(onChainMarket.price, marginBps).toPrecision(4))));
+                        }}
                           className={cn("rounded-xl border p-2.5 text-left text-sm", priceMode === m ? "border-primary bg-primary/10" : "border-border")}>
                           <span className="block font-semibold">{m === "MARKET" ? "Market price" : "Fixed price"}</span>
                           <span className="text-xs text-muted-foreground">{m === "MARKET" ? "Follows the market" : "Stays the same"}</span>
@@ -279,6 +283,9 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
                       </div>
                     )}
                   </div>
+                )}
+                {!marketOffered && p.pricing?.mode === "MARKET" && (
+                  <p className="rounded-lg bg-muted p-2.5 text-xs text-muted-foreground">This pool follows the market. Its market price can't be read right now, so it can't be changed here; the field below is the pool's stored price only.</p>
                 )}
                 {(!marketOffered || priceMode === "FIXED") && (
                 <div className="space-y-1">

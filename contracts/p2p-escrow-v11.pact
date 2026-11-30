@@ -64,6 +64,10 @@
   (defconst PRICE_FRESH_S:integer 300)
   (defconst MIN_UPDATE_S:integer 30)
   (defconst MAX_JUMP_BPS:integer 1000)        ; 10% per update
+  ;; ...and at most this far from the hour's anchor (the price at the start of the current hour of updates), so a
+  ;; misused agent key cannot walk a price far by many small steps; a larger move needs governance (or the next hour).
+  (defconst MAX_BAND_BPS:integer 2500)        ; 25% per hour
+  (defconst ANCHOR_S:integer 3600)
   (defconst MARGIN_MAX_BPS:integer 5000)      ; a market-price pool's margin: -50% to +50%
 
   ;; --------------------------------------------------------------- capabilities
@@ -157,7 +161,9 @@
   ;; Market price of one KDA per currency ("USDT", "USDC", "BRO", "kb-ETH", ...), in that currency.
   (defschema price-row
     price:decimal
-    at:time)
+    at:time
+    anchor:decimal             ; the price the current hour's updates are measured from
+    anchor-at:time)
 
   ;; How a pool is priced. No row = FIXED (the offer's own price).
   (defschema pricing-row
@@ -253,12 +259,18 @@
       (enforce (> (length agent) 0) "No price agent")
       (with-capability (ACCOUNT_AUTH agent)
         (valid-price-value price)
-        (with-default-read market-prices currency { "price": 0.0, "at": EPOCH } { "price" := last, "at" := updated }
+        (with-default-read market-prices currency { "price": 0.0, "at": EPOCH, "anchor": 0.0, "anchor-at": EPOCH }
+          { "price" := last, "at" := updated, "anchor" := anchor, "anchor-at" := anchor-at }
           (enforce (> last 0.0) (format "No {} price yet: governance sets the first one" [currency]))
           (enforce (>= (diff-time (now) updated) (dec MIN_UPDATE_S)) "Price updated too recently")
-          (let ((jump (/ (* (abs (- price last)) 10000.0) last)))
-            (enforce (<= jump (dec MAX_JUMP_BPS)) "Price moved more than allowed in one update")))
-        (update market-prices currency { "price": price, "at": (now) })
+          (let* ((jump (/ (* (abs (- price last)) 10000.0) last))
+                 (roll (or (<= anchor 0.0) (>= (diff-time (now) anchor-at) (dec ANCHOR_S))))
+                 (base (if roll last anchor))
+                 (base-at (if roll (now) anchor-at))
+                 (band (/ (* (abs (- price base)) 10000.0) base)))
+            (enforce (<= jump (dec MAX_JUMP_BPS)) "Price moved more than allowed in one update")
+            (enforce (<= band (dec MAX_BAND_BPS)) "Price moved more than allowed in an hour: governance can set it")
+            (update market-prices currency { "price": price, "at": (now), "anchor": base, "anchor-at": base-at })))
         (emit-event (MARKET_PRICE currency price))
         price)))
 
@@ -267,7 +279,7 @@
     (with-capability (GOVERNANCE)
       (enforce (> (length currency) 0) "Currency required")
       (valid-price-value price)
-      (write market-prices currency { "price": price, "at": (now) })
+      (write market-prices currency { "price": price, "at": (now), "anchor": price, "anchor-at": (now) })
       (emit-event (MARKET_PRICE currency price))
       price))
 
@@ -681,7 +693,7 @@
           (emit-event (TRADE_EVENT trade-id offer-id (if giveaway "COMPLETED" "FUNDED") seller buyer amount))
           trade-id)))))
 
-  ;; Instant swap: the buyer pays amount * price of the token (rounded to the token's precision, "due") and receives
+  ;; Instant swap: the buyer pays amount * price of the token (rounded up to the token's precision, "due") and receives
   ;; the KDA in one transaction. `pay` is the most the buyer agrees to pay: it must cover what is due, and only what is
   ;; due is transferred (a market-price pool's price is set at this moment, so the buyer signs a little headroom).
   ;; The buyer signs the token's TRANSFER capability (buyer -> seller, pay).
@@ -705,7 +717,8 @@
                (checked (check-worst-price side price))
                (fee  (fee-for amount))
                (prec (token::precision))
-               (due  (round (* amount price) prec))
+               ;; rounded up, in the seller's favor (the client pays the same rounded-up amount for a fixed price)
+               (due  (ceiling (* amount price) prec))
                (net  (- amount fee))
                (pool (offer-vault offer-id)))
           (enforce (> due 0.0) "Payment rounds to zero")

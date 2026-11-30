@@ -6,7 +6,7 @@
 ;; (set-market-price-gov), the creator's worst price and the taker's "worst-price" (transaction data).
 ;; Deploy like revision 3: keyset "gov-keyset" in the data (both governance keys, keys-all), both keys signing
 ;; unrestricted, gas limit 100000. The same file deploys on chain 1 and chain 2.
-;; First market prices below: 2026-11-30T05:32:41.000Z from https://marketplace.kadena.ws/api/market/kda (CoinGecko; tokens from Mercatus).
+;; First market prices below: CoinGecko, 2026-11-30T05:41:52.000Z (BRO has no reference price, so BRO pools stay fixed-price).
 ;; Kadena P2P Marketplace escrow, version 11.
 ;;
 ;; What changed from v10
@@ -73,6 +73,10 @@
   (defconst PRICE_FRESH_S:integer 300)
   (defconst MIN_UPDATE_S:integer 30)
   (defconst MAX_JUMP_BPS:integer 1000)        ; 10% per update
+  ;; ...and at most this far from the hour's anchor (the price at the start of the current hour of updates), so a
+  ;; misused agent key cannot walk a price far by many small steps; a larger move needs governance (or the next hour).
+  (defconst MAX_BAND_BPS:integer 2500)        ; 25% per hour
+  (defconst ANCHOR_S:integer 3600)
   (defconst MARGIN_MAX_BPS:integer 5000)      ; a market-price pool's margin: -50% to +50%
 
   ;; --------------------------------------------------------------- capabilities
@@ -166,7 +170,9 @@
   ;; Market price of one KDA per currency ("USDT", "USDC", "BRO", "kb-ETH", ...), in that currency.
   (defschema price-row
     price:decimal
-    at:time)
+    at:time
+    anchor:decimal             ; the price the current hour's updates are measured from
+    anchor-at:time)
 
   ;; How a pool is priced. No row = FIXED (the offer's own price).
   (defschema pricing-row
@@ -262,12 +268,18 @@
       (enforce (> (length agent) 0) "No price agent")
       (with-capability (ACCOUNT_AUTH agent)
         (valid-price-value price)
-        (with-default-read market-prices currency { "price": 0.0, "at": EPOCH } { "price" := last, "at" := updated }
+        (with-default-read market-prices currency { "price": 0.0, "at": EPOCH, "anchor": 0.0, "anchor-at": EPOCH }
+          { "price" := last, "at" := updated, "anchor" := anchor, "anchor-at" := anchor-at }
           (enforce (> last 0.0) (format "No {} price yet: governance sets the first one" [currency]))
           (enforce (>= (diff-time (now) updated) (dec MIN_UPDATE_S)) "Price updated too recently")
-          (let ((jump (/ (* (abs (- price last)) 10000.0) last)))
-            (enforce (<= jump (dec MAX_JUMP_BPS)) "Price moved more than allowed in one update")))
-        (update market-prices currency { "price": price, "at": (now) })
+          (let* ((jump (/ (* (abs (- price last)) 10000.0) last))
+                 (roll (or (<= anchor 0.0) (>= (diff-time (now) anchor-at) (dec ANCHOR_S))))
+                 (base (if roll last anchor))
+                 (base-at (if roll (now) anchor-at))
+                 (band (/ (* (abs (- price base)) 10000.0) base)))
+            (enforce (<= jump (dec MAX_JUMP_BPS)) "Price moved more than allowed in one update")
+            (enforce (<= band (dec MAX_BAND_BPS)) "Price moved more than allowed in an hour: governance can set it")
+            (update market-prices currency { "price": price, "at": (now), "anchor": base, "anchor-at": base-at })))
         (emit-event (MARKET_PRICE currency price))
         price)))
 
@@ -276,7 +288,7 @@
     (with-capability (GOVERNANCE)
       (enforce (> (length currency) 0) "Currency required")
       (valid-price-value price)
-      (write market-prices currency { "price": price, "at": (now) })
+      (write market-prices currency { "price": price, "at": (now), "anchor": price, "anchor-at": (now) })
       (emit-event (MARKET_PRICE currency price))
       price))
 
@@ -690,7 +702,7 @@
           (emit-event (TRADE_EVENT trade-id offer-id (if giveaway "COMPLETED" "FUNDED") seller buyer amount))
           trade-id)))))
 
-  ;; Instant swap: the buyer pays amount * price of the token (rounded to the token's precision, "due") and receives
+  ;; Instant swap: the buyer pays amount * price of the token (rounded up to the token's precision, "due") and receives
   ;; the KDA in one transaction. `pay` is the most the buyer agrees to pay: it must cover what is due, and only what is
   ;; due is transferred (a market-price pool's price is set at this moment, so the buyer signs a little headroom).
   ;; The buyer signs the token's TRANSFER capability (buyer -> seller, pay).
@@ -714,7 +726,8 @@
                (checked (check-worst-price side price))
                (fee  (fee-for amount))
                (prec (token::precision))
-               (due  (round (* amount price) prec))
+               ;; rounded up, in the seller's favor (the client pays the same rounded-up amount for a fixed price)
+               (due  (ceiling (* amount price) prec))
                (net  (- amount fee))
                (pool (offer-vault offer-id)))
           (enforce (> due 0.0) "Payment rounds to zero")
@@ -874,13 +887,14 @@
 ;; First market prices for this chain's currencies; the agent keeps them current from here.
 ;; Chain 2 gets the platform's agent too (until now it had none: its pools are instant swaps, which no agent
 ;; releases), so the same account can feed chain 2's prices.
-(if (= (at "chain-id" (chain-data)) "1")
-  [
-    (free.p2p-escrow-v11.set-market-price-gov "USDT" 0.00522511)
-    (free.p2p-escrow-v11.set-market-price-gov "USDC" 0.00522511)
-    (free.p2p-escrow-v11.set-market-price-gov "BRO" 0.000002278576)
-    (free.p2p-escrow-v11.set-market-price-gov "FLUX" 0.105692569977) ]
-  [ (free.p2p-escrow-v11.set-agent "k:0e9b8dc7443dfd5c83507ff4b2aad3df4ef3b32e7c0cb269ae9dae00b77f28b3")
-    (free.p2p-escrow-v11.set-market-price-gov "kb-USDC" 0.005225014249)
-    (free.p2p-escrow-v11.set-market-price-gov "kb-ETH" 0.000003122166)
-    (free.p2p-escrow-v11.set-market-price-gov "kb-USDT" 0.00522511) ])
+(let ((chain (at "chain-id" (chain-data))))
+  (enforce (contains chain ["1" "2"]) "This upgrade is for chains 1 and 2 only")
+  (if (= chain "1")
+    [
+    (free.p2p-escrow-v11.set-market-price-gov "USDT" 0.00522531)
+    (free.p2p-escrow-v11.set-market-price-gov "USDC" 0.00522531)
+    (free.p2p-escrow-v11.set-market-price-gov "FLUX" 0.106186689307) ]
+    [ (free.p2p-escrow-v11.set-agent "k:0e9b8dc7443dfd5c83507ff4b2aad3df4ef3b32e7c0cb269ae9dae00b77f28b3")
+    (free.p2p-escrow-v11.set-market-price-gov "kb-USDC" 0.00522531)
+    (free.p2p-escrow-v11.set-market-price-gov "kb-ETH" 0.000003122216)
+    (free.p2p-escrow-v11.set-market-price-gov "kb-USDT" 0.00522531) ]))
