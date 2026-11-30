@@ -8,7 +8,7 @@ import { useRefreshV11 } from "@/hooks/useV11";
 import { useAutoRelease } from "@/hooks/useAutoRelease";
 import { autoPoolNote } from "@/lib/autoReleaseApi";
 import { appChainShortfall, isInsufficientFunds } from "@/lib/kadena";
-import { GAS_V11_SETTLE, GAS_V11_TAKE, buildFreeTakeTx, buildTakeAndSettleTx, buildTakeTx, freeTakeFits, gasKda, newTradeId, payAmountFor, readFreeTakes, tokenBalance, tokenPayFor, tokenPrecision, tradeVault, type FreeTakes } from "@/lib/v11";
+import { GAS_V11_SETTLE, GAS_V11_TAKE, TAKER_SLIPPAGE, buildFreeTakeTx, buildTakeAndSettleTx, buildTakeTx, freeTakeFits, gasKda, newTradeId, payAmountFor, readFreeTakes, takerWorstPrice, tokenBalance, tokenPayFor, tokenPrecision, tradeVault, type FreeTakes } from "@/lib/v11";
 import { exactPay, sendV11 } from "@/lib/v11ui";
 import { rememberTradeNetwork, type PoolListing } from "@/lib/poolsApi";
 import { chainLabel, isGiveawayPool, isInstant, kadenaToken, missingReceivingAddress, networkLabel, paymentNetwork, windowLabel } from "@/lib/markets";
@@ -80,16 +80,21 @@ export function TakeSheet({ pool: p, open, onOpenChange, profileMap = {}, onTake
 
   const n = parseFloat(amount);
   const valid = Number.isFinite(n) && n > 0;
-  // instant: the exact token amount as a Pact decimal string (rounded up to the token's precision)
+  // a market-price pool's price is set when the take lands: the taker allows a little headroom (TAKER_SLIPPAGE)
+  const floating = p?.pricing?.mode === "MARKET";
+  // instant: the token amount as a Pact decimal string (rounded up to the token's precision). For a market-price pool
+  // it is the most the buyer agrees to pay; the contract transfers only what is due at the moment of the swap.
   const tokenPay = useMemo(() => {
     if (!p || !valid || !instant) return "";
-    try { return tokenPayFor(n, p.price, precision ?? token?.precision ?? 12); } catch { return ""; }
-  }, [p, valid, n, instant, precision, token?.precision]);
+    try { return tokenPayFor(n, floating ? p.price * (1 + TAKER_SLIPPAGE) : p.price, precision ?? token?.precision ?? 12); } catch { return ""; }
+  }, [p, valid, n, instant, floating, precision, token?.precision]);
+  const worst = p ? takerWorstPrice(p) : undefined;
   const pay = !p || !valid ? 0 : instant ? Number(tokenPay || 0) : payAmountFor(n, p.price);
   /** This take goes through the gas station: the buyer has no KDA for gas on this chain and the take fits today's free limits. */
   const freeGas = !!p && needsGas && freeTakeFits(freeTakes, p, valid ? n : 0);
   const noAddress = !!p && missingReceivingAddress(p);
   const problem = !p ? null
+    : p.pausedReason ? p.pausedReason
     : noAddress ? "The seller has not added a receiving address yet"
     : !valid ? "Enter an amount"
     : n < minTake ? `At least ${kdaAmount(minTake)} KDA`
@@ -131,7 +136,7 @@ export function TakeSheet({ pool: p, open, onOpenChange, profileMap = {}, onTake
       }
       if (station) {
         requestKey = await sendV11(`Taking ${kdaAmount(n)} KDA from the pool (gas paid by Kadena Nexus)`, () =>
-          buildFreeTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, station));
+          buildFreeTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, station, worst));
       } else if (instant) {
         const bal = await tokenBalance(p.token, account.account, p.chain);
         if (bal < pay) { toast.error(`Not enough ${p.currency} on chain ${p.chain}`, { description: `This swap needs ${payText} on chain ${p.chain}; your account has ${bal.toLocaleString("en-US", { maximumFractionDigits: token?.precision ?? 12 })} ${p.currency} there.` }); return; }
@@ -141,10 +146,10 @@ export function TakeSheet({ pool: p, open, onOpenChange, profileMap = {}, onTake
         // the taker is the KDA holder: it locks `n` KDA in the trade's vault
         const vault = await tradeVault(tradeId);
         requestKey = await sendV11(`Locking ${kdaAmount(n)} KDA for the buyer`, () =>
-          buildTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, "BUY", vault));
+          buildTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, "BUY", vault, worst));
       } else {
         requestKey = await sendV11(free ? `Claiming ${kdaAmount(n)} KDA` : `Taking ${kdaAmount(n)} KDA from the pool`, () =>
-          buildTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, "SELL"));
+          buildTakeTx(tradeId, p.poolId, account.account, account.publicKey, n, "SELL", undefined, worst));
       }
       if (network) rememberTradeNetwork(tradeId, network);
       toast.success(free ? `${kdaAmount(n)} KDA is yours` : instant ? "Swapped" : p.side === "SELL" ? `${kdaAmount(n)} KDA locked for you` : `${kdaAmount(n)} KDA locked for the buyer`, { description: `Request key: ${requestKey.slice(0, 16)}…` });
@@ -214,8 +219,14 @@ export function TakeSheet({ pool: p, open, onOpenChange, profileMap = {}, onTake
                   <p className="text-sm">Nothing to pay. The KDA goes straight to your wallet when you claim.</p>
                 ) : (
                   <>
-                    <p className="text-xs text-muted-foreground">{p.side === "SELL" ? "You pay" : "You receive"}</p>
+                    <p className="text-xs text-muted-foreground">{p.side === "SELL" ? (floating ? (instant ? "You pay at most" : "You pay about") : "You pay") : (floating ? "You receive about" : "You receive")}</p>
                     <p className="font-mono text-2xl font-bold tabular-nums">{valid ? payText : "—"}</p>
+                    {floating && (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Market price{p.pricing.marginBps ? ` ${p.pricing.marginBps > 0 ? "+" : "−"}${Math.abs(p.pricing.marginBps) / 100}%` : ""}: the exact price is set when your take lands
+                        {instant ? " and only what is due is paid." : ` and shown in the trade.`} It can move at most {TAKER_SLIPPAGE * 100}% {p.side === "SELL" ? "up" : "down"} from this, or the take is refused.
+                      </p>
+                    )}
                     <p className="mt-1 text-xs text-muted-foreground">
                       {formatFiat(p.price, p.currency)} {p.currency} per KDA
                       {instant ? <> · <Zap className="inline h-3 w-3 text-orange-600" /> paid from your Kadena account on chain {p.chain} in the same transaction</> : p.side === "SELL" ? <> · {p.networks.length === 1 ? `by ${networkLabel(p.networks[0])}` : network ? `by ${networkLabel(network)}` : p.currency} within {windowLabel(p.payWindow)} of taking</> : <> · the buyer pays you within {windowLabel(p.payWindow)}, then you release</>}

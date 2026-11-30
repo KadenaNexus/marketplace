@@ -27,7 +27,9 @@
     "test:auto-release": "node --test server/autoRelease.test.js",
     "test:authz": "node --test server/authz.test.js",
     "test:share": "node --test server/share.test.js",
-    "test:price-guard": "node --test server/priceGuard.test.js"
+    "test:price-guard": "node --test server/priceGuard.test.js",
+    "test:price-feed": "node --test server/priceFeed.test.js",
+    "test:contract": "bash contracts/test/run.sh"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",

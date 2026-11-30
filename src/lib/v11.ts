@@ -13,7 +13,7 @@ import {
   CONTRACT_FQN_V11, GAS_PRICE, NETWORK_ID, PLATFORM_ARBITER,
   clientFor, pactNumber, signerPayloadForAccount, type Escrow,
 } from "./kadena";
-import { DEFAULT_CHAIN, V11_CHAINS as TABLE_CHAINS, canonicalRef, parseRef, toRef, tokenPayFor as exactTokenPay } from "../../shared/v11-chains.js";
+import { CURRENCIES, DEFAULT_CHAIN, V11_CHAINS as TABLE_CHAINS, canonicalRef, parseRef, toRef, tokenPayFor as exactTokenPay } from "../../shared/v11-chains.js";
 
 export const V11_FQN = CONTRACT_FQN_V11;
 /** Chains read for pools and trades (VITE_V11_CHAINS, default the table's: 1,2). */
@@ -42,6 +42,19 @@ export type PoolState = "OPEN" | "CLOSED";
 export type TradeState = "FUNDED" | "PAID" | "DISPUTED" | "COMPLETED" | "SPLIT" | "REFUNDED" | "CANCELLED";
 export const ACTIVE_TRADE_STATES: TradeState[] = ["FUNDED", "PAID", "DISPUTED"];
 
+/**
+ * How a pool is priced (contract revision 4). FIXED: its own price. MARKET: the on-chain market price × (1 + margin),
+ * set at each take, never worse for the creator than `limit` (0 = none; SELL: lowest, BUY: highest).
+ */
+export interface PoolPricing { mode: "FIXED" | "MARKET"; marginBps: number; limit: number }
+export const FIXED_PRICING: PoolPricing = { mode: "FIXED", marginBps: 0, limit: 0 };
+/** A market price written on chain by the agent: one KDA in the currency, and when. */
+export interface ChainMarketPrice { price: number; at: string }
+/** The contract refuses a take on a market price older than this (PRICE_FRESH_S). */
+export const PRICE_FRESH_S = 300;
+/** Headroom a taker allows on a market-price pool between reading the price and the take landing (worst-price). */
+export const TAKER_SLIPPAGE = 0.01;
+
 export interface Pool {
   /** reference: "2:pool-…" on chain 2, the bare id on chain 1 */
   poolId: string;
@@ -62,6 +75,12 @@ export interface Pool {
   state: PoolState;
   createdAt?: string;
   takes: number;
+  /** FIXED unless the creator chose market price (revision 4) */
+  pricing: PoolPricing;
+  /** The pool's own stored price. For a MARKET pool `price` above is the price a take gets now. */
+  fixedPrice: number;
+  /** MARKET only: why it cannot be taken right now (price feed out of date, or the market is past the creator's limit) */
+  pausedReason?: string;
 }
 
 export interface Trade {
@@ -145,7 +164,51 @@ function toPool(chain: string, id: string, o: Record<string, unknown>): Pool {
     price: pactNumber(o.price), currency: String(o.currency ?? ""), token: String(o.token ?? ""),
     payWindow: pactNumber(o["pay-window"]), expiresAt: isoOrUndef(o["expires-at"]), agent: String(o.agent ?? ""),
     state: o.state === "CLOSED" ? "CLOSED" : "OPEN", createdAt: isoOrUndef(o["created-at"]), takes: pactNumber(o.takes),
+    pricing: FIXED_PRICING, fixedPrice: pactNumber(o.price),
   };
+}
+function toPricing(p: unknown): PoolPricing {
+  const o = (p ?? {}) as Record<string, unknown>;
+  return o.mode === "MARKET" ? { mode: "MARKET", marginBps: pactNumber(o["margin-bps"]), limit: pactNumber(o.limit) } : FIXED_PRICING;
+}
+/** The price a take of a MARKET pool gets with this market price, as the contract works it out (12 decimals, floored). */
+export function marketPoolPrice(market: number, marginBps: number): number {
+  return Math.floor(market * (1 + marginBps / 10000) * 1e12) / 1e12;
+}
+/**
+ * A pool with its pricing applied: for a MARKET pool `price` becomes what a take gets now, or `pausedReason` says
+ * why it cannot be taken (no fresh price, or the market is past the creator's limit).
+ */
+export function applyPricing(pool: Pool, pricing: PoolPricing, market: ChainMarketPrice | null | undefined, now = Date.now()): Pool {
+  if (pricing.mode !== "MARKET") return { ...pool, pricing };
+  const fresh = !!market && market.price > 0 && (now - Date.parse(market.at)) / 1000 <= PRICE_FRESH_S;
+  if (!fresh) return { ...pool, pricing, pausedReason: "The market price is being updated. Try again in a minute." };
+  const price = marketPoolPrice(market!.price, pricing.marginBps);
+  const past = pricing.limit > 0 && (pool.side === "SELL" ? price < pricing.limit : price > pricing.limit);
+  return { ...pool, pricing, price, pausedReason: past ? (pool.side === "SELL" ? "The market is below this seller's lowest price." : "The market is above this buyer's highest price.") : undefined };
+}
+/** The currencies whose market price is kept on `chain` (the site's table). */
+const chainCurrencies = (chain: string) => CURRENCIES.filter((c: { chain: string }) => c.chain === chain).map((c: { symbol: string }) => c.symbol as string);
+/** Pricing of these pools and the chain's market prices, or null when the contract has no market pricing yet. */
+async function readPricing(chain: string, ids: string[]): Promise<{ pricing: PoolPricing[]; markets: Record<string, ChainMarketPrice> } | null> {
+  const curs = chainCurrencies(chain);
+  try {
+    const d = (await local(`{"p": [${ids.map((id) => `(${V11_FQN}.get-pricing ${q(id)})`).join(" ")}], "m": [${curs.map((c) => `(try {} (${V11_FQN}.get-market-price ${q(c)}))`).join(" ")}]}`, chain)) as { p: unknown[]; m: Record<string, unknown>[] };
+    const markets: Record<string, ChainMarketPrice> = {};
+    curs.forEach((c, i) => { const m = d.m?.[i]; const at = isoOrUndef(m?.at); if (m && pactNumber(m.price) > 0 && at) markets[c] = { price: pactNumber(m.price), at }; });
+    return { pricing: (d.p || []).map(toPricing), markets };
+  } catch { return null; }
+}
+/** Whether the contract on `chain` has market pricing (revision 4), and the market prices kept there. */
+export async function readPricingInfo(chain: string): Promise<{ supported: boolean; prices: Record<string, ChainMarketPrice> }> {
+  const r = await readPricing(chain, []);
+  return { supported: r !== null, prices: r?.markets ?? {} };
+}
+async function withPricing(chain: string, pools: Pool[]): Promise<Pool[]> {
+  if (!pools.length) return pools;
+  const r = await readPricing(chain, pools.map((p) => parseRef(p.poolId).id));
+  if (!r) return pools;
+  return pools.map((p, i) => applyPricing(p, r.pricing[i] ?? FIXED_PRICING, r.markets[p.currency]));
 }
 function toTrade(chain: string, id: string, t: Record<string, unknown>): Trade {
   return {
@@ -162,12 +225,14 @@ function toTrade(chain: string, id: string, t: Record<string, unknown>): Trade {
 export async function readPools(): Promise<Pool[]> {
   return eachChain(async (chain) => {
     const d = (await local(`(map (lambda (k) { "id": k, "o": (${V11_FQN}.get-offer k) }) (${V11_FQN}.list-offer-ids))`, chain)) as { id: string; o: Record<string, unknown> }[];
-    return (d || []).map((x) => toPool(chain, x.id, x.o));
+    return withPricing(chain, (d || []).map((x) => toPool(chain, x.id, x.o)));
   });
 }
 export async function readPool(ref: string): Promise<Pool | null> {
   const { chain, id } = parseRef(ref);
-  try { return toPool(chain, id, (await local(`(${V11_FQN}.get-offer ${q(id)})`, chain)) as Record<string, unknown>); } catch { return null; }
+  let p: Pool;
+  try { p = toPool(chain, id, (await local(`(${V11_FQN}.get-offer ${q(id)})`, chain)) as Record<string, unknown>); } catch { return null; }
+  return (await withPricing(chain, [p]))[0];
 }
 /** Every trade on every v11 chain. */
 export async function readTrades(): Promise<Trade[]> {
@@ -211,9 +276,10 @@ type Cap = [string, ...unknown[]];
 /** Local demo only (VITE_DEMO_TIME=1): the demo Pact server has no block time, so each transaction carries the time. */
 const DEMO_TIME = import.meta.env?.VITE_DEMO_TIME === "1";
 /** One v11 transaction on `chain` (the chain of the pool or trade it acts on). */
-function tx(chain: string, code: string, account: string, pubKey: string, caps: Cap[], gasLimit = GAS_V11) {
+function tx(chain: string, code: string, account: string, pubKey: string, caps: Cap[], gasLimit = GAS_V11, data?: Record<string, unknown>) {
   const signer = signerPayloadForAccount(account, pubKey);
   const b = Pact.builder.execution(code);
+  for (const [k, v] of Object.entries(data ?? {})) b.addData(k, v as never);
   if (DEMO_TIME) b.addData("demo-now", new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
   return b
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -223,22 +289,34 @@ function tx(chain: string, code: string, account: string, pubKey: string, caps: 
 }
 const AUTH = `${V11_FQN}.ACCOUNT_AUTH`;
 
+/** The set-pricing call for a pool (revision 4), or "" to leave it as it is. */
+const pricingCode = (id: string, pr?: PoolPricing | null) => {
+  if (!pr) return "";
+  const bps = Math.round(pr.marginBps);
+  return `\n(${V11_FQN}.set-pricing ${q(id)} ${q(pr.mode)} ${bps < 0 ? `(- ${-bps})` : bps} ${dec(pr.mode === "MARKET" ? pr.limit : 0)})`;
+};
+/** Gas a set-pricing call adds to a transaction. */
+export const GAS_V11_PRICING = 3000;
+
 export interface CreatePoolParams {
   /** reference from newPoolId(chainForCurrency(currency)) */
   poolId: string; creator: string; pubKey: string; side: "SELL" | "BUY"; total: number; min: number; max: number;
   price: number; currency: string; token?: string; payWindow: number; expiresAt?: string | null; agent?: string;
+  /** MARKET: the pool follows the market from the start (in the same transaction); omitted or FIXED: a fixed price */
+  pricing?: PoolPricing | null;
   /** required for SELL: (await poolVault(poolId)) */
   vault?: string;
 }
 export function buildCreatePoolTx(p: CreatePoolParams) {
   const { chain, id } = parseRef(p.poolId);
-  const code = `(${V11_FQN}.create-offer ${q(id)} ${q(p.creator)} ${q(p.side)} ${dec(p.total)} ${dec(p.min)} ${dec(p.max)} ${dec(p.price)} ${q(p.currency)} ${q(p.token ?? "")} ${Math.round(p.payWindow)} ${timeLit(p.expiresAt)} ${q(p.agent ?? "")})`;
+  const market = p.pricing?.mode === "MARKET" ? p.pricing : null;
+  const code = `(${V11_FQN}.create-offer ${q(id)} ${q(p.creator)} ${q(p.side)} ${dec(p.total)} ${dec(p.min)} ${dec(p.max)} ${dec(p.price)} ${q(p.currency)} ${q(p.token ?? "")} ${Math.round(p.payWindow)} ${timeLit(p.expiresAt)} ${q(p.agent ?? "")})${pricingCode(id, market)}`;
   const caps: Cap[] = [["coin.GAS"], [AUTH, p.creator]];
   if (p.side === "SELL") {
     if (!p.vault) throw new Error("vault required for a SELL pool");
     caps.push(["coin.TRANSFER", p.creator, p.vault, { decimal: dec(p.total) }]);
   }
-  return tx(chain, code, p.creator, p.pubKey, caps, GAS_V11_CREATE);
+  return tx(chain, code, p.creator, p.pubKey, caps, GAS_V11_CREATE + (market ? GAS_V11_PRICING : 0));
 }
 /** Add KDA to a pool. Only a SELL pool moves coins (into its vault), so only then is the coin.TRANSFER capability asked for. */
 export function buildTopUpTx(poolRef: string, creator: string, pubKey: string, amount: number, side: "SELL" | "BUY", vault?: string) {
@@ -254,9 +332,21 @@ export function buildWithdrawTx(poolRef: string, creator: string, pubKey: string
   const { chain, id } = parseRef(poolRef);
   return tx(chain, `(${V11_FQN}.withdraw ${q(id)} ${dec(amount)})`, creator, pubKey, [["coin.GAS"], [AUTH, creator]]);
 }
-export function buildUpdatePoolTx(poolRef: string, creator: string, pubKey: string, u: { min: number; max: number; price: number; payWindow: number; expiresAt?: string | null; agent?: string }) {
+/** `pricing`: also change how the pool is priced (set-pricing, same transaction); omit to leave it. */
+export function buildUpdatePoolTx(poolRef: string, creator: string, pubKey: string, u: { min: number; max: number; price: number; payWindow: number; expiresAt?: string | null; agent?: string; pricing?: PoolPricing | null }) {
   const { chain, id } = parseRef(poolRef);
-  return tx(chain, `(${V11_FQN}.update-offer ${q(id)} ${dec(u.min)} ${dec(u.max)} ${dec(u.price)} ${Math.round(u.payWindow)} ${timeLit(u.expiresAt)} ${q(u.agent ?? "")})`, creator, pubKey, [["coin.GAS"], [AUTH, creator]]);
+  return tx(chain, `(${V11_FQN}.update-offer ${q(id)} ${dec(u.min)} ${dec(u.max)} ${dec(u.price)} ${Math.round(u.payWindow)} ${timeLit(u.expiresAt)} ${q(u.agent ?? "")})${pricingCode(id, u.pricing)}`,
+    creator, pubKey, [["coin.GAS"], [AUTH, creator]], GAS_V11 + (u.pricing ? GAS_V11_PRICING : 0));
+}
+/**
+ * The taker's limit for a market-price pool ("worst-price" in the transaction data, revision 4): taking from a SELL
+ * pool the taker pays, so at most the price seen plus TAKER_SLIPPAGE; from a BUY pool the taker receives, so at least
+ * the price seen minus it. Undefined for a fixed-price pool (its price cannot move under the taker).
+ */
+export function takerWorstPrice(pool: Pick<Pool, "pricing" | "price" | "side">): string | undefined {
+  if (pool.pricing?.mode !== "MARKET") return undefined;
+  const w = pool.side === "SELL" ? pool.price * (1 + TAKER_SLIPPAGE) : pool.price * (1 - TAKER_SLIPPAGE);
+  return dec(Math.floor(w * 1e12) / 1e12);
 }
 export function buildClosePoolTx(poolRef: string, creator: string, pubKey: string) {
   const { chain, id } = parseRef(poolRef);
@@ -269,14 +359,14 @@ function sameChain(tradeRef: string, poolRef: string) {
   return { chain: o.chain, tradeId: t.id, poolId: o.id };
 }
 /** Take a slice. For a BUY pool the taker is the KDA holder and locks `amount` (pass the trade vault). */
-export function buildTakeTx(tradeRef: string, poolRef: string, taker: string, pubKey: string, amount: number, side: "SELL" | "BUY", tradeVaultAccount?: string) {
+export function buildTakeTx(tradeRef: string, poolRef: string, taker: string, pubKey: string, amount: number, side: "SELL" | "BUY", tradeVaultAccount?: string, worstPrice?: string) {
   const { chain, tradeId, poolId } = sameChain(tradeRef, poolRef);
   const caps: Cap[] = [["coin.GAS"], [AUTH, taker]];
   if (side === "BUY") {
     if (!tradeVaultAccount) throw new Error("trade vault required for a BUY pool");
     caps.push(["coin.TRANSFER", taker, tradeVaultAccount, { decimal: dec(amount) }]);
   }
-  return tx(chain, `(${V11_FQN}.take-offer ${q(tradeId)} ${q(poolId)} ${q(taker)} ${dec(amount)})`, taker, pubKey, caps, GAS_V11_TAKE);
+  return tx(chain, `(${V11_FQN}.take-offer ${q(tradeId)} ${q(poolId)} ${q(taker)} ${dec(amount)})`, taker, pubKey, caps, GAS_V11_TAKE, worstPrice ? { "worst-price": { decimal: worstPrice } } : undefined);
 }
 /** Instant: pay `pay` (a decimal string from tokenPayFor) of `tokenModule` to the seller and receive the KDA in one transaction. */
 export function buildTakeAndSettleTx(tradeRef: string, poolRef: string, taker: string, pubKey: string, amount: number, tokenModule: string, seller: string, pay: string) {
@@ -347,9 +437,9 @@ function freeTx(chain: string, code: string, data: Record<string, unknown>, buye
     .setNetworkId(NETWORK_ID).createTransaction();
 }
 /** Take a slice of a SELL pool with the station paying the gas. */
-export function buildFreeTakeTx(tradeRef: string, poolRef: string, taker: string, pubKey: string, amount: number, station: string) {
+export function buildFreeTakeTx(tradeRef: string, poolRef: string, taker: string, pubKey: string, amount: number, station: string, worstPrice?: string) {
   const { chain, tradeId, poolId } = sameChain(tradeRef, poolRef);
-  return freeTx(chain, FREE_TAKE_CODE, { trade: tradeId, offer: poolId, taker, amount: { decimal: dec(amount) }, "taker-guard": takerGuard(taker, pubKey) }, taker, pubKey, station);
+  return freeTx(chain, FREE_TAKE_CODE, { trade: tradeId, offer: poolId, taker, amount: { decimal: dec(amount) }, "taker-guard": takerGuard(taker, pubKey), "worst-price": worstPrice ? { decimal: worstPrice } : undefined }, taker, pubKey, station);
 }
 /** The buyer's I paid, Cancel or Open dispute on a trade taken for free, with the station paying the gas. */
 export function buildFreeStepTx(which: FreeStep, tradeRef: string, buyer: string, pubKey: string, station: string) {
