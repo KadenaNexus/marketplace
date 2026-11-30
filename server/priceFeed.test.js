@@ -31,14 +31,14 @@ test("reference prices come from CoinGecko only; stale quotes and BRO get none",
 });
 
 test("the feed stays inside the contract's hourly band, or lets the price go stale", () => {
-  const on = { price: 0.0055, atMs: T0, anchor: 0.005, anchorAtMs: T0 - 600000 };
+  const on = { price: 0.0055, atMs: T0, anchor: 0.005, anchorAtMs: T0 - 600000, reference: 0.005 };
   assert.equal(nextPrice(on, 0.0063, T0 + 60000), null, "24% band from 0.005: 0.0063 (26%) is outside, nothing is written");
   assert.equal(nextPrice(on, 0.0059, T0 + 60000), "0.0059", "0.0059 is inside the band and the step");
   assert.equal(nextPrice({ ...on, anchorAtMs: T0 - 3600000 }, 0.0063, T0 + 60000), "0.005995", "a new hour measures from the price on chain (0.0055); the step is 9%");
 });
 
 test("each write steps at most 9% toward the target, waits for a real move or the refresh", () => {
-  const on = { price: 0.005, atMs: T0 };
+  const on = { price: 0.005, atMs: T0, reference: 0.005 };
   assert.equal(nextPrice(on, 0.006, T0 + 20000), null, "too soon after the last write");
   assert.equal(nextPrice(on, 0.006, T0 + 60000), "0.00545", "a 20% move is cut to 9%");
   assert.equal(nextPrice(on, 0.00505, T0 + 60000), "0.00505", "a 1% move is written");
@@ -46,6 +46,8 @@ test("each write steps at most 9% toward the target, waits for a real move or th
   assert.equal(nextPrice(on, 0.005005, T0 + 130000), "0.005", "but the price is refreshed before it goes stale");
   assert.equal(nextPrice(null, 0.005, T0), null, "no first price from the feed (governance sets it)");
   assert.equal(nextPrice(on, null, T0 + 60000), null, "no market reading, nothing written");
+  assert.equal(nextPrice({ ...on, reference: 0.0033 }, 0.00505, T0 + 60000), null, "more than 49% from the governance reference: left stale, not refused on chain");
+  assert.equal(nextPrice({ ...on, reference: undefined }, 0.00505, T0 + 60000), null, "no reference (old row): nothing written");
 });
 
 /** A fake chain node: /local answers the agent and prices per chain, /send records the transaction. */
@@ -56,7 +58,7 @@ function fakeNode(chains) {
     if (url.includes("/local")) {
       const ch = chains[c];
       if (!ch) return { ok: true, json: async () => ({ result: { status: "failure", error: { message: "Cannot resolve free.p2p-escrow-v11.get-market-price" } } }) };
-      return { ok: true, json: async () => ({ result: { status: "success", data: { agent: ch.agent, prices: ch.list.map((cur) => ch.prices[cur] ? { price: ch.prices[cur].price, at: { timep: new Date(ch.prices[cur].atMs).toISOString() } } : {}) } } }) };
+      return { ok: true, json: async () => ({ result: { status: "success", data: { agent: ch.agent, prices: ch.list.map((cur) => ch.prices[cur] ? { price: ch.prices[cur].price, at: { timep: new Date(ch.prices[cur].atMs).toISOString() }, reference: ch.prices[cur].reference ?? ch.prices[cur].price } : {}) } } }) };
     }
     sent.push({ chain: c, body: JSON.parse(opts.body) });
     return { ok: true, json: async () => ({ requestKeys: [sent.at(-1).body.cmds[0].hash] }) };

@@ -94,23 +94,34 @@ After deploying, the module hashes must be: escrow `pIbMOO3bUcA-XA0xMpSw0jc0j9x6
 
 ## Upgrade 3 (revision 4, 2026-11-30): market-price pools
 
-Generate the exact payload with `node contracts/deploy/build-upgrade-rev4.mjs`. It creates three new tables and
-leaves existing pools, trades, vaults and release-agent configuration in place.
+Pools can follow the market (market price ± margin, set when a trade starts). A **separate price key** writes the prices
+(not the release agent): at most one update per 30 s, 10% per update, 25% per hour, and 50% from the governance
+reference. Takes refuse a price older than 5 minutes. BRO stays fixed-price (no outside price). Existing pools, trades,
+vaults and the release agent are unchanged. Hash before: `pIbMOO3bUcA-XA0xMpSw0jc0j9x6JrCmQPdJMw49FYg`.
 
-1. On each chain, verify the current module hash is `pIbMOO3bUcA-XA0xMpSw0jc0j9x6JrCmQPdJMw49FYg` and the
-   governance keyset is unchanged. Preview the exact payload with the existing governance keys, then check the proposed revision 4
-   hash matches on chains 1 and 2. Repeat the migration preview after any change to the payload.
-2. After the migration, fund a separate price-only account for gas. Governance calls `set-price-agent` with that account
-   and `set-market-price-gov` with independently verified fresh prices for USDT, USDC and FLUX on chain 1, and
-   kb-USDC, kb-USDT and kb-ETH on chain 2. Leave BRO fixed. Market pricing remains unavailable until seeded.
-3. Configure `PRICE_FEED_SECRET` for the price-only account, separately from `AUTO_RELEASE_SECRET`. Check the actual
-   prices and request results on the nodes. The status API labels queued updates as submitted.
-4. Compare existing vault addresses and run an existing fixed take, an open-trade settlement, a vault withdrawal
-   and a sponsored market take against the upgraded state before inviting buyers.
+1. **Create the price key on the server** (it never leaves the server):
 
-Price updates are limited to 10% per update, one per 30 seconds per currency, 25% per rolling anchor period,
-and 50% from the last governance reference. Re-anchor only after independently checking the quote. To revoke
-the price key, governance calls `set-price-agent ""` on each chain. `PRICE_FEED=off` stops the server loop.
+       node server/scripts/new-agent-key.mjs /path/to/marketplace/.env PRICE_FEED_SECRET
+
+   It prints the price account (`k:…`). Send it about **1 KDA on chain 1 and 1 KDA on chain 2** for gas, and give
+   the `k:` account to Claude.
+2. **Claude builds the upgrade with that account** (`node contracts/deploy/build-upgrade-rev4.mjs k:<price account>`),
+   so the upgrade, `set-price-agent` and fresh prices go in **one signed transaction per chain**, then dry-runs it on
+   mainnet chains 1 and 2 and gives you the file and the expected module hash. If you sign more than a day later, ask
+   for a fresh build (the first prices are also the 50% reference).
+3. **Deploy on chain 1, then chain 2** in Chainweaver like revision 3: gas payer `k:18368d2e…004e`, **gas limit
+   100000**, keyset `gov-keyset` with both governance keys (keys-all), both signers unrestricted. Preview must say
+   **Write succeeded**. Keep both request keys.
+4. **Merge the pull request** and restart the server so it reads `PRICE_FEED_SECRET`. Within a couple of minutes
+   `GET https://marketplace.kadena.ws/api/v11/price-feed` shows both chains updated.
+5. **Send Claude the request keys** to check the hashes, the prices on both chains and a dry-run market take.
+
+Off switches: `PRICE_FEED=off` on the server (market-price takes stop after 5 minutes; fixed pools keep working), or
+governance `(free.p2p-escrow-v11.set-price-agent "")` on each chain. A move of more than 50% from the reference needs
+governance to set a new price (`set-market-price-gov`) after checking it.
+
+The upgrade alone (`build-upgrade-rev4.mjs` with no account) also works; market pricing then stays off until
+governance runs `set-price-agent` and seeds prices on each chain separately.
 
 ## Before you start
 

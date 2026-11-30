@@ -35,6 +35,7 @@ export const STALE_MARKET_MS = 5 * 60 * 1000; // a market price this old is not 
 export const BAND_BPS = 2400;         // inside the contract's 2500 (25%) from the hour's anchor
 export const ANCHOR_S = 3600;
 export const DEX_MISMATCH_BPS = 500;  // 5%
+export const REFERENCE_BPS = 4900;    // inside the contract's 50% from the governance reference
 /** Currencies with a feed: every pool currency with a CoinGecko reference (not BRO). */
 export const FED = ["USDT", "USDC", "kb-USDT", "kb-USDC", "kb-ETH", "FLUX"];
 const COINGECKO = () => process.env.PRICE_FEED_REFERENCE_URL || "https://api.coingecko.com/api/v3/simple/price?ids=kadena,ethereum,zelcash&vs_currencies=usd&include_last_updated_at=true";
@@ -99,6 +100,9 @@ export function nextPrice(onChain, target, nowMs) {
   const roll = !(onChain.anchor > 0) || !Number.isFinite(onChain.anchorAtMs) || (nowMs - onChain.anchorAtMs) / 1000 >= ANCHOR_S;
   const base = roll ? onChain.price : onChain.anchor;
   if (Math.abs(target - base) / base * 10000 > BAND_BPS) return null; // outside the band: let it go stale (see above)
+  // the governance reference: a price more than 50% from it is refused by the contract, and since all of a chain's
+  // updates share one transaction, one refused currency would hold back the others. Leave it stale instead.
+  if (!(onChain.reference > 0) || Math.abs(target - onChain.reference) / onChain.reference * 10000 > REFERENCE_BPS) return null;
   const max = onChain.price * (1 + STEP_BPS / 10000), min = onChain.price * (1 - STEP_BPS / 10000);
   const p = Math.min(max, Math.max(min, target));
   const moved = Math.abs(p - onChain.price) / onChain.price * 10000;
@@ -169,7 +173,8 @@ export function createPriceFeed({
           const at = row?.at && Date.parse(row.at.timep || row.at.time || row.at);
           const a = row?.anchor == null ? NaN : Number(typeof row.anchor === "object" ? row.anchor.decimal ?? row.anchor.int : row.anchor);
           const aAt = row?.["anchor-at"] && Date.parse(row["anchor-at"].timep || row["anchor-at"].time || row["anchor-at"]);
-          if (p > 0 && Number.isFinite(at)) prices[cur] = { price: p, atMs: at, anchor: a, anchorAtMs: aAt };
+          const ref = row?.reference == null ? NaN : Number(typeof row.reference === "object" ? row.reference.decimal ?? row.reference.int : row.reference);
+          if (p > 0 && Number.isFinite(at)) prices[cur] = { price: p, atMs: at, anchor: a, anchorAtMs: aAt, reference: ref };
         });
         return { agent: String(d.result.data.agent ?? ""), prices };
       } catch (e) { last = e; }
