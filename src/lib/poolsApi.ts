@@ -7,8 +7,14 @@ import type { Pool } from "./v11";
 import { authHeaders } from "./authHeaders";
 
 export interface PoolDetails { networks: string[]; notes: string }
+/**
+ * The server's price check (server/priceGuard.js), present when the price is 5% or more against the pool's creator:
+ * `pct` how far, `market` the market price in the pool's currency, `hidden` left out of the market list (10% or more,
+ * not confirmed), `kept` the creator confirmed this price ("Keep this price", for 24 hours).
+ */
+export interface PriceGuard { pct: number; market: number; hidden: boolean; kept: boolean }
 /** A pool as the server lists it: chain fields plus its off-chain details. */
-export type PoolListing = Pool & PoolDetails & { hidden: boolean };
+export type PoolListing = Pool & PoolDetails & { hidden: boolean; priceGuard?: PriceGuard | null };
 
 type Auth = { wallet: string; publicKey: string; signedCmd: unknown };
 const proof = (s: unknown) => (typeof s === "string" ? s : JSON.stringify(s));
@@ -33,6 +39,16 @@ export async function getPoolsOf(wallet: string): Promise<PoolListing[]> {
     const d = await r.json();
     return Array.isArray(d) ? d.map((p) => ({ ...p, hidden: !!p.hidden })) : [];
   } catch { return []; }
+}
+
+/** POST /api/pools/:id/price-ok (the creator): keep a price that is far from the market; shown again for 24 hours. */
+export async function keepPoolPrice(poolId: string, a: Auth): Promise<void> {
+  const r = await fetch(`/api/pools/${encodeURIComponent(poolId)}/price-ok`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...a }),
+  });
+  if (!r.ok) throw new Error(await errorOf(r, "Could not confirm the price"));
 }
 
 /** GET /api/pools/:id/details: the networks and notes (public). Null when unknown. */

@@ -8,15 +8,20 @@
  * :poolId is a reference (chain.js): "2:pool-…" for a pool on chain 2, the bare id on chain 1; pool_details is keyed
  * by it, so the same id on the two chains has two rows.
  *
- *   GET /api/pools                   -> [pool…]  open pools from the chain + networks, notes, hidden flag (cached ~15 s)
+ *   GET /api/pools                   -> [pool…]  open pools from the chain + networks, notes, hidden flag, priceGuard (cached ~15 s)
  *   GET /api/pools/of/:wallet        -> [pool…]  that wallet's pools, open and closed, newest first (public, no addresses)
  *   GET /api/pools/:poolId/details   -> { poolId, networks, notes, updatedAt }                 (public, no addresses)
  *   PUT /api/pools/:poolId/details   { wallet, publicKey, signedCmd, networks, payout, notes? } (the creator, once the pool is on the chain)
  *   GET /api/pools/:poolId/payout    (wallet, publicKey, signedCmd[, tradeId] in the query)
  *                                    -> { poolId, networks, payout, notes, isMine }            (creator, a party of a trade on the pool, arbiter)
+ *   POST /api/pools/:poolId/price-ok { wallet, publicKey, signedCmd }                       (the creator keeps a price far from the market; server/priceGuard.js)
+ *
+ * `priceGuard` (server/priceGuard.js): null, or { pct, market, hidden, kept } when the price is 5% or more against the creator;
+ * the site leaves `hidden` pools out of the market list.
  */
 import { configFor, fetchChain, parseRef, readPool, readTrade } from "./chain.js";
 import { createChainCache } from "./trust.js";
+import { registerPriceGuardRoutes, withPriceGuard } from "./priceGuard.js";
 
 const TRC20 = /^T[1-9A-HJ-NP-Za-km-z]{33}$/, ERC20 = /^0x[0-9a-fA-F]{40}$/;
 /** network -> address shape (same list as the client's new-offer form) */
@@ -55,7 +60,7 @@ export async function legacyPayoutDetails(pool, poolId, currency) {
     .map((n) => ({ method: n.split(":")[0], value: r.payout[n], network: n.split(":")[1] }));
 }
 
-export function registerPoolRoutes(app, { getPool, requireAuth, sendAuthError, chain = createChainCache({ fetchOffers: fetchChain, freshMs: 15 * 1000 }), readPoolFn = readPool, readTradeFn = readTrade }) {
+export function registerPoolRoutes(app, { getPool, requireAuth, sendAuthError, chain = createChainCache({ fetchOffers: fetchChain, freshMs: 15 * 1000 }), readPoolFn = readPool, readTradeFn = readTrade, getMarket = null, now = () => Date.now() }) {
   // a reference: the on-chain id (1–128 characters, the contract's limit) with an optional "<chain>:" in front
   const okId = (ref) => { if (typeof ref !== "string") return false; const { id } = parseRef(ref); return id.length > 0 && id.length <= 128; };
   const auth = (req, res, from) => {
@@ -78,10 +83,10 @@ export function registerPoolRoutes(app, { getPool, requireAuth, sendAuthError, c
     ]);
     const d = new Map(det.rows.map((x) => [x.pool_id, x])), h = new Map(hid.rows.map((x) => [x.offer_id, x]));
     res.set("Cache-Control", "public, max-age=15");
-    return res.json(open.map((p) => ({
+    return res.json(await withPriceGuard(db, open.map((p) => ({
       ...p, networks: d.get(p.poolId)?.networks || [], notes: d.get(p.poolId)?.notes || "",
       hidden: h.has(p.poolId) ? { reason: h.get(p.poolId).reason, hiddenAt: h.get(p.poolId).hidden_at } : null,
-    })));
+    })), getMarket, now()));
   });
 
   // A creator's pools, closed ones included (the chain lists open pools only): pools with trades from the cached
@@ -109,8 +114,10 @@ export function registerPoolRoutes(app, { getPool, requireAuth, sendAuthError, c
     const d = ids.length ? (await db.query("SELECT pool_id, networks, notes FROM pool_details WHERE pool_id = ANY($1)", [ids])).rows : [];
     const dm = new Map(d.map((x) => [x.pool_id, x]));
     res.set("Cache-Control", "no-store");
-    return res.json(all.map((p) => ({ ...p, networks: dm.get(p.poolId)?.networks || [], notes: dm.get(p.poolId)?.notes || "", hidden: null })));
+    return res.json(await withPriceGuard(db, all.map((p) => ({ ...p, networks: dm.get(p.poolId)?.networks || [], notes: dm.get(p.poolId)?.notes || "", hidden: null })), getMarket, now()));
   });
+
+  registerPriceGuardRoutes(app, { getPool, requireAuth, sendAuthError, readPoolFn, parseRef });
 
   app.get("/api/pools/:poolId/details", async (req, res) => {
     const id = req.params.poolId;

@@ -21,7 +21,7 @@ import { authProof } from "@/lib/session";
 import { useMarket, vsMarket, vsMarketText } from "@/lib/market";
 import { formatFiat } from "@/lib/utils";
 import {
-  DEFAULT_PAY_WINDOW, EXPIRY_DAYS, KADENA_TOKENS, PAY_WINDOWS, POOL_CURRENCIES, addressProblem, chainForCurrency, chainLabel, currenciesForSide, isKadenaToken, isStableCurrency, networksFor,
+  DEFAULT_EXPIRY_DAYS, DEFAULT_PAY_WINDOW, EXPIRY_DAYS, KADENA_TOKENS, PAY_WINDOWS, POOL_CURRENCIES, addressProblem, chainForCurrency, chainLabel, currenciesForSide, isKadenaToken, isStableCurrency, networksFor,
 } from "@/lib/markets";
 import { TradeEmailGate, useNeedsTradeEmail } from "../TradeEmail";
 import { useMyCompletedTrades, useTermsGate } from "../Trust";
@@ -65,7 +65,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
   const [networks, setNetworks] = useState<string[]>(["USDT:TRC20"]);
   const [addresses, setAddresses] = useState<Record<string, string>>({});
   const [payWindow, setPayWindow] = useState(DEFAULT_PAY_WINDOW);
-  const [expiryDays, setExpiryDays] = useState(0);
+  const [expiryDays, setExpiryDays] = useState(DEFAULT_EXPIRY_DAYS);
   const [giveaway, setGiveaway] = useState(false);
   const [notes, setNotes] = useState("");
   const [autoRelease, setAutoRelease] = useState(true);
@@ -172,7 +172,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
       if (!coin) throw new Error(`No KDA account on chain ${chain} for ${account.account}. ${currency} offers live on chain ${chain}: move some KDA to chain ${chain} in Linx Wallet first.`);
 
       const vault = side === "SELL" ? await poolVault(poolId) : undefined;
-      const expiresAt = expiryDays > 0 ? new Date(Date.now() + expiryDays * 86400000).toISOString() : null;
+      const expiresAt = new Date(Date.now() + Math.max(1, expiryDays) * 86400000).toISOString();
       const requestKey = await sendV11(
         free ? `Locking the ${fmt(totalN)} KDA giveaway` : side === "SELL" ? `Locking ${fmt(totalN)} KDA in your pool` : "Posting your buy offer",
         () => buildCreatePoolTx({
@@ -388,6 +388,7 @@ export function CreatePoolForm({ onSuccess, role = "seller", compact = false }: 
               <SelectTrigger id="expiry" className="h-12"><SelectValue /></SelectTrigger>
               <SelectContent>{EXPIRY_DAYS.map((x) => <SelectItem key={x.days} value={String(x.days)}>{x.label}</SelectItem>)}</SelectContent>
             </Select>
+            <p className="text-xs text-muted-foreground">After this nobody can take from it, so an old price can't be used against you when the market moves. We remind you a day before; renew it in one tap.</p>
           </div>
 
           {!free && (

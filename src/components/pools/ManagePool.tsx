@@ -16,7 +16,7 @@ import { GAS_V11, buildClosePoolTx, buildTopUpTx, buildUpdatePoolTx, buildWithdr
 import { exactPay, sendV11 } from "@/lib/v11ui";
 import { getPoolPayout, putPoolDetails, type PoolListing } from "@/lib/poolsApi";
 import { authProof } from "@/lib/session";
-import { EXPIRY_DAYS, PAY_WINDOWS, addressProblem, chainLabel, isGiveawayPool, isInstant, isStableCurrency, networkLabel, networksFor } from "@/lib/markets";
+import { DEFAULT_EXPIRY_DAYS, EXPIRY_DAYS, PAY_WINDOWS, addressProblem, chainLabel, isGiveawayPool, isInstant, isStableCurrency, networkLabel, networksFor } from "@/lib/markets";
 import { TradeCode } from "../TradeCode";
 import { EscrowStatus } from "../EscrowStatus";
 import { ConfirmDialog } from "../TradeSafety";
@@ -29,6 +29,12 @@ import { toast } from "sonner";
 
 const num = (s: string) => { const n = parseFloat(s); return Number.isFinite(n) ? n : NaN; };
 const ACTIVE = new Set(["FUNDED", "PAID", "DISPUTED"]);
+/** The expiry option closest to the time a pool has left (1 day when it has none or it has passed). */
+const nearestExpiry = (iso?: string) => {
+  const left = iso ? (Date.parse(iso) - Date.now()) / 86400000 : 0;
+  if (!(left > 0)) return DEFAULT_EXPIRY_DAYS;
+  return EXPIRY_DAYS.reduce((a, b) => (Math.abs(b.days - left) < Math.abs(a.days - left) ? b : a)).days;
+};
 
 interface ManagePoolProps {
   pool: PoolListing | null;
@@ -46,7 +52,9 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
   const [tab, setTab] = useState<"trades" | "history" | "topup" | "withdraw" | "edit">("trades");
   const [amount, setAmount] = useState("");
   const [min, setMin] = useState(""); const [max, setMax] = useState(""); const [price, setPrice] = useState("");
-  const [payWindow, setPayWindow] = useState(1800); const [expiryDays, setExpiryDays] = useState(0);
+  const [payWindow, setPayWindow] = useState(1800); const [expiryDays, setExpiryDays] = useState(DEFAULT_EXPIRY_DAYS);
+  // the expiry is "N days from now": saved only when chosen, or when the pool has none yet (every pool expires now)
+  const [expiryTouched, setExpiryTouched] = useState(false);
   const [networks, setNetworks] = useState<string[]>([]);
   const [addresses, setAddresses] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState("");
@@ -65,7 +73,7 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
     if (!open || !p) return;
     setTab("trades"); setAmount("");
     setMin(String(p.min)); setMax(String(p.max)); setPrice(String(p.price)); setPayWindow(p.payWindow);
-    setExpiryDays(p.expiresAt ? Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 86400000)) : 0);
+    setExpiryDays(nearestExpiry(p.expiresAt)); setExpiryTouched(false);
     setNetworks(p.networks); setNotes(p.notes); setAddresses({});
     if (account && stable && p.side === "SELL") {
       (async () => {
@@ -122,9 +130,11 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
     if (!free && !(pr > 0)) throw new Error("Enter the price");
     if (stable && p.side === "SELL") for (const n of networks) { const pb = addressProblem(n, addresses[n] ?? ""); if (pb) throw new Error(`${networkLabel(n)}: ${pb}`); }
     if (stable && networks.length === 0) throw new Error("Choose at least one network");
-    const changed = mn !== p.min || mx !== p.max || pr !== p.price || payWindow !== p.payWindow || agentToSave !== p.agent || expiryDays !== (p.expiresAt ? Math.max(1, Math.round((Date.parse(p.expiresAt) - Date.now()) / 86400000)) : 0);
+    const newExpiry = expiryTouched || !p.expiresAt || isExpired(p);
+    const changed = mn !== p.min || mx !== p.max || pr !== p.price || payWindow !== p.payWindow || agentToSave !== p.agent || newExpiry;
     if (changed) {
-      const expiresAt = expiryDays > 0 ? new Date(Date.now() + expiryDays * 86400000).toISOString() : null;
+      // keep the current expiry unless a new one is chosen (or the pool has none, or it has passed)
+      const expiresAt = newExpiry ? new Date(Date.now() + Math.max(1, expiryDays) * 86400000).toISOString() : p.expiresAt!;
       await sendV11("Updating your pool", () => buildUpdatePoolTx(p.poolId, account!.account, account!.publicKey, { min: mn, max: mx, price: pr, payWindow, expiresAt, agent: agentToSave }));
     }
     if (!free) {
@@ -223,7 +233,16 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
                 <div className="space-y-1"><Label htmlFor="edit-max">Max per trade</Label><Input id="edit-max" type="number" inputMode="decimal" step="any" value={max} onChange={(e) => setMax(e.target.value)} className="h-11 font-mono" /></div>
               </div>
               {!free && (
-                <div className="space-y-1"><Label htmlFor="edit-price">Price per KDA ({p.currency})</Label><Input id="edit-price" type="number" inputMode="decimal" step="any" value={price} onChange={(e) => setPrice(e.target.value)} className="h-11 font-mono" /></div>
+                <div className="space-y-1">
+                  <Label htmlFor="edit-price">Price per KDA ({p.currency})</Label>
+                  <Input id="edit-price" type="number" inputMode="decimal" step="any" value={price} onChange={(e) => setPrice(e.target.value)} className="h-11 font-mono" />
+                  {p.priceGuard && (
+                    <p className="text-xs text-amber-700 dark:text-amber-300" role="note">
+                      Market now: <button type="button" className="font-mono underline" onClick={() => setPrice(String(Number(p.priceGuard!.market.toPrecision(4))))}>{formatFiat(p.priceGuard.market, p.currency)}</button> {p.currency}.
+                      {" "}Your current price is {p.priceGuard.pct}% {p.side === "BUY" ? "above" : "below"} it, in the other side's favor. Tap the market price to use it.
+                    </p>
+                  )}
+                </div>
               )}
               {!free && !instant && (
                 <div className="space-y-1">
@@ -236,10 +255,15 @@ export function ManagePool({ pool: p, open, onOpenChange, trades, onOpenTrade }:
               )}
               <div className="space-y-1">
                 <Label htmlFor="edit-expiry">Expires</Label>
-                <Select value={String(expiryDays)} onValueChange={(v) => setExpiryDays(Number(v))}>
+                <Select value={String(expiryDays)} onValueChange={(v) => { setExpiryDays(Number(v)); setExpiryTouched(true); }}>
                   <SelectTrigger id="edit-expiry" className="h-11"><SelectValue /></SelectTrigger>
-                  <SelectContent>{EXPIRY_DAYS.map((x) => <SelectItem key={x.days} value={String(x.days)}>{x.days === 0 ? "No expiry" : `In ${x.label}`}</SelectItem>)}</SelectContent>
+                  <SelectContent>{EXPIRY_DAYS.map((x) => <SelectItem key={x.days} value={String(x.days)}>{`In ${x.label}`}</SelectItem>)}</SelectContent>
                 </Select>
+                <p className="text-xs text-muted-foreground">
+                  {!p.expiresAt ? "This pool has no expiry yet. Saving sets one, so an old price can't be taken when the market moves."
+                    : isExpired(p) ? "Expired. Saving renews it from now."
+                    : `Now ends ${format(new Date(p.expiresAt), "d MMM, HH:mm")}.${expiryTouched ? " Saving sets the new expiry from now." : ""}`}
+                </p>
               </div>
               {stable && (
                 <div className="space-y-2 rounded-xl border border-border p-3">

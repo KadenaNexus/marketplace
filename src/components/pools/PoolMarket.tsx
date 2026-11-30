@@ -65,7 +65,8 @@ export function PoolFilterBar({ filters, onChange, side }: { filters: PoolFilter
 }
 
 /**
- * Pools that match the filters, for the side I am on. Mine are shown even when nothing is left. A pool whose
+ * Pools that match the filters, for the side I am on. Mine are shown even when nothing is left. A pool the server
+ * paused for its price (far from the market against its creator, server/priceGuard.js) is not listed. A pool whose
  * chain, currency and token module do not match the table (e.g. "kb-USDC" naming another module) is not listed,
  * and neither is a USDT/USDC sell pool with no receiving address yet (nobody could pay it).
  */
@@ -74,7 +75,7 @@ export function filterPools(pools: PoolListing[], side: "buyer" | "seller", f: P
   const amount = parseFloat(f.amount);
   return pools
     .filter((p) => p.side === want)
-    .filter((p) => p.creator === me || (isTakeable(p) && !p.hidden && poolFitsTable(p) && !missingReceivingAddress(p)))
+    .filter((p) => p.creator === me || (isTakeable(p) && !p.hidden && !p.priceGuard?.hidden && poolFitsTable(p) && !missingReceivingAddress(p)))
     .filter((p) => !f.instantOnly || isInstant(p))
     .filter((p) => !f.pay || p.currency === f.pay || p.networks.includes(f.pay))
     .filter((p) => !(amount > 0) || p.creator === me || (amount >= p.min && amount <= p.max && amount <= p.available))
@@ -120,6 +121,7 @@ export function PoolMarket({ side, refreshTrigger = 0, filters: outer }: PoolMar
     setParams(next, { replace: true });
     if (!p) { toast.info("That offer is closed", { description: "Here's what's open now." }); return; }
     if (p.creator === me) setManaging(p);
+    else if (p.priceGuard?.hidden) toast.info("That offer is paused", { description: "Its price is far from the market, so it waits for its creator to update it." });
     else if (isTakeable(p)) setTaking(p);
     else toast.info("Nothing is left in that offer");
     setTimeout(() => document.getElementById(`pool-card-${p.poolId}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 200);
