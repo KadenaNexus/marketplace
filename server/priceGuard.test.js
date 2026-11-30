@@ -8,7 +8,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
 import express from "express";
-import { againstCreatorPct, priceGuardFor, driftNotice, priceGuardRound, marketRef } from "./priceGuard.js";
+import { againstCreatorPct, priceGuardFor, driftNotice, priceGuardRound, marketRef, stepOf } from "./priceGuard.js";
 import { registerPoolRoutes } from "./pools.js";
 import { emailable } from "./tradeEmails.js";
 
@@ -124,4 +124,27 @@ test("routes: the market list and My pools carry priceGuard; only the creator ca
   chainPools.set(P().poolId, P({ price: 0.0095 }));
   const again = await (await fetch(`${base}/api/pools`)).json();
   assert.equal(again.find((p) => p.poolId === P().poolId).priceGuard.hidden, true);
+});
+
+test("a kept price covers only the step it was kept at, and a lapsed keep is told again", async () => {
+  const at = new Date(NOW - 3600000).toISOString();
+  // kept at 12% (step 10): fine at 15%, paused again at 45% (step 40)
+  const kept12 = { price: "0.0058", pct: 12, acked_at: at };
+  assert.equal(stepOf(12), 10); assert.equal(stepOf(45), 40); assert.equal(stepOf(3), 5);
+  const m15 = { ...MARKET, prices: { USD: 0.0058 / 1.15 } }, m45 = { ...MARKET, prices: { USD: 0.0058 / 1.45 } };
+  assert.equal(priceGuardFor(P({ price: 0.0058 }), m15, kept12, NOW).hidden, false);
+  assert.equal(priceGuardFor(P({ price: 0.0058 }), m45, kept12, NOW).hidden, true);
+  // the keep ran out (25 h): same price and step as before, but a new notice because the kind names that keep
+  const lapsed = { price: "0.009633", pct: 85, acked_at: new Date(NOW - 25 * 3600000).toISOString() };
+  const k = driftNotice(P(), 85, 0.0052, true, lapsed).kind;
+  assert.notEqual(k, driftNotice(P(), 85, 0.0052, true).kind);
+  assert.match(k, /^price-drift-0\.009633-80-k[0-9a-z]+$/); assert.ok(k.length <= 64);
+});
+
+test("keeping a price records the gap at that moment", async () => {
+  chainPools.set(P().poolId, P());
+  const r = await fetch(`${base}/api/pools/${P().poolId}/price-ok`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ wallet: ME, publicKey: "x", signedCmd: "x" }) });
+  assert.equal(r.status, 200);
+  const row = (await db.query("SELECT pct FROM pool_price_acks WHERE pool_id = $1", [P().poolId])).rows[0];
+  assert.equal(Math.round(row.pct), 85);
 });

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useWallet } from "@/hooks/useWallet";
 import { useRefreshV11, useV11Config } from "@/hooks/useV11";
-import { buildUpdatePoolTx } from "@/lib/v11";
+import { buildUpdatePoolTx, readPool } from "@/lib/v11";
 import { sendV11 } from "@/lib/v11ui";
 import { keepPoolPrice, type PoolListing } from "@/lib/poolsApi";
 import { authProof } from "@/lib/session";
@@ -23,7 +23,9 @@ export function PriceGuardNote({ pool: p, onManage }: { pool: PoolListing; onMan
   const { account } = useWallet();
   const refresh = useRefreshV11();
   const [busy, setBusy] = useState(false);
-  const g = p.priceGuard;
+  // the market list is cached for a few seconds: show the confirmation at once instead of waiting for it
+  const [keptPrice, setKeptPrice] = useState<number | null>(null);
+  const g = p.priceGuard && keptPrice === p.price ? { ...p.priceGuard, hidden: false, kept: true } : p.priceGuard;
   if (!g) return null;
   const dir = p.side === "BUY" ? "above" : "below";
   const keep = async () => {
@@ -32,6 +34,7 @@ export function PriceGuardNote({ pool: p, onManage }: { pool: PoolListing; onMan
     try {
       const signedCmd = await authProof(account.account, account.publicKey);
       await keepPoolPrice(p.poolId, { wallet: account.account, publicKey: account.publicKey, signedCmd });
+      setKeptPrice(p.price);
       toast.success("Price kept", { description: "Your offer shows in the market again for 24 hours, or until the price changes." });
       refresh();
     } catch (e) {
@@ -72,10 +75,13 @@ export function RenewPoolButton({ pool: p }: { pool: PoolListing }) {
     if (!account) return toast.error("Connect your wallet");
     setBusy(true);
     try {
+      // the pool as it is on the chain now, not the cached listing, so a just-saved edit is not written back over
+      const live = await readPool(p.poolId);
+      if (!live || live.state !== "OPEN") throw new Error("This pool is no longer open");
       // the contract accepts only the current release agent or none (same rule as Manage → Edit)
-      const agent = cfgLoading || p.agent === (cfg?.agent ?? "") ? p.agent : "";
+      const agent = cfgLoading || live.agent === (cfg?.agent ?? "") ? live.agent : "";
       const expiresAt = new Date(Date.now() + DEFAULT_EXPIRY_DAYS * DAY).toISOString();
-      await sendV11("Renewing your pool", () => buildUpdatePoolTx(p.poolId, account.account, account.publicKey, { min: p.min, max: p.max, price: p.price, payWindow: p.payWindow, expiresAt, agent }));
+      await sendV11("Renewing your pool", () => buildUpdatePoolTx(p.poolId, account.account, account.publicKey, { min: live.min, max: live.max, price: live.price, payWindow: live.payWindow, expiresAt, agent }));
       toast.success("Renewed for 1 day");
       refresh();
     } catch (e) {

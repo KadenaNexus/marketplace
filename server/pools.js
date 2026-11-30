@@ -117,7 +117,7 @@ export function registerPoolRoutes(app, { getPool, requireAuth, sendAuthError, c
     return res.json(await withPriceGuard(db, all.map((p) => ({ ...p, networks: dm.get(p.poolId)?.networks || [], notes: dm.get(p.poolId)?.notes || "", hidden: null })), getMarket, now()));
   });
 
-  registerPriceGuardRoutes(app, { getPool, requireAuth, sendAuthError, readPoolFn, parseRef });
+  registerPriceGuardRoutes(app, { getPool, requireAuth, sendAuthError, readPoolFn, parseRef, getMarket });
 
   app.get("/api/pools/:poolId/details", async (req, res) => {
     const id = req.params.poolId;
