@@ -59,7 +59,7 @@ function fakeNode(chains) {
       return { ok: true, json: async () => ({ result: { status: "success", data: { agent: ch.agent, prices: ch.list.map((cur) => ch.prices[cur] ? { price: ch.prices[cur].price, at: { timep: new Date(ch.prices[cur].atMs).toISOString() } } : {}) } } }) };
     }
     sent.push({ chain: c, body: JSON.parse(opts.body) });
-    return { ok: true, text: async () => "{}" };
+    return { ok: true, json: async () => ({ requestKeys: [sent.at(-1).body.cmds[0].hash] }) };
   };
   return { fetchFn, sent };
 }
@@ -73,11 +73,12 @@ test("a round signs one transaction per chain with only the prices that need wri
   };
   const { fetchFn, sent } = fakeNode(chains);
   let t = T0;
+  let outage = false;
   const cg = { kadena: { usd: 0.0052, last_updated_at: Math.floor(T0 / 1000) }, zelcash: { usd: 0.05, last_updated_at: Math.floor(T0 / 1000) } };
   chains["1"].list = ["USDT", "FLUX"];
   chains["1"].prices = { USDT: { price: 0.005, atMs: T0 - 60000 }, FLUX: { price: 0.104, atMs: T0 - 60000 } };
   const market = { prices: { USD: 0.0052, FLUX: 0.104 }, updatedAt: new Date(T0).toISOString() };
-  const feed = createPriceFeed({ getMarket: async () => market, getReference: async () => cg, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
+  const feed = createPriceFeed({ getMarket: async () => market, getReference: async () => { if (outage) throw new Error("outage"); return cg; }, config, fetchFn, apis: ["https://node"], contract: "free.p2p-escrow-v11",
     currencies: { "1": ["USDT", "FLUX"], "2": ["kb-USDC"] }, now: () => t, log: { warn() {} } });
   const r = await feed.round();
   assert.deepEqual(r["1"], { USDT: "0.0052" }, "FLUX (0.0052 / 0.05 = 0.104) did not move: left alone");
@@ -88,6 +89,12 @@ test("a round signs one transaction per chain with only the prices that need wri
   assert.equal(cmd.meta.sender, agent);
   assert.deepEqual(cmd.signers[0].clist, [{ name: "coin.GAS", args: [] }, { name: "free.p2p-escrow-v11.ACCOUNT_AUTH", args: [agent] }]);
   assert.equal(cmd.meta.chainId, "1");
+
+  outage = true;
+  t = T0 + 11 * 60 * 1000;
+  assert.deepEqual(await feed.round(), { skipped: "reference unavailable" });
+  assert.equal(sent.length, 1, "an outage never republishes cached prices");
+  assert.deepEqual(referencePrices({ kadena: { usd: 0.005, last_updated_at: T0 / 1000 + 3600 } }, T0), {});
 
   // a reference that stopped updating: no readings, so nothing is pushed and the chain price goes stale
   t = T0 + 11 * 60 * 1000;

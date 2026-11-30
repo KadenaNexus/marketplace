@@ -1,11 +1,11 @@
 /**
- * Market-price feed for escrow v11 (revision 4, contracts/p2p-escrow-v11.pact): the release agent writes the KDA
+ * Market-price feed for escrow v11 (revision 4, contracts/p2p-escrow-v11.pact): the dedicated price agent writes the KDA
  * price of every pool currency on chain, so market-price pools can be taken at the market price of that moment.
  *
  * Every FEED_INTERVAL (60 s) for each chain:
  *   - the reference price per currency comes from CoinGecko, never from a DEX pool someone could push: USDT, USDC,
  *     kb-USDT and kb-USDC are the KDA/USD price; kb-ETH and FLUX are KDA/USD divided by ETH/USD or FLUX/USD. A reading
- *     whose CoinGecko quote is more than 10 minutes old is ignored. BRO has no reference price, so it gets no feed
+ *     whose CoinGecko quote is more than 5 minutes old is ignored. BRO has no reference price, so it gets no feed
  *     (BRO pools stay fixed-price). The Mercatus price (server/market.js) is only a cross-check: when it disagrees
  *     with the reference by more than DEX_MISMATCH_BPS, that currency is not written;
  *   - the target is the median of the last 5 minutes of readings, so one odd reading does not reach the chain;
@@ -18,7 +18,7 @@
  *     signed by the agent (capabilities coin.GAS and ACCOUNT_AUTH(agent); the agent pays the gas, about 0.00003 KDA).
  * Nothing is sent while the contract has no price feed yet (before the upgrade) or names another agent on that chain.
  *
- * Env: AUTO_RELEASE_SECRET (the agent key, shared with server/autoRelease.js; unset = off), PRICE_FEED=off to stop it,
+ * Env: PRICE_FEED_SECRET (dedicated price key; unset = off), PRICE_FEED=off to stop it,
  *      PRICE_FEED_INTERVAL_MS (default 60000).
  */
 import { hash as blakeHash } from "@kadena/cryptography-utils";
@@ -31,7 +31,7 @@ export const STEP_BPS = 900;          // below the contract's 1000 (10%) per upd
 export const CHANGE_BPS = 20;         // 0.2%: smaller moves wait for the refresh
 export const REFRESH_S = 120;         // well inside the contract's 5-minute freshness
 export const MIN_GAP_S = 35;          // the contract allows one update per currency every 30 s
-export const STALE_MARKET_MS = 10 * 60 * 1000; // a market price this old is not used (the chain price then goes stale and market-price takes stop)
+export const STALE_MARKET_MS = 5 * 60 * 1000; // a market price this old is not used (the chain price then goes stale and market-price takes stop)
 export const BAND_BPS = 2400;         // inside the contract's 2500 (25%) from the hour's anchor
 export const ANCHOR_S = 3600;
 export const DEX_MISMATCH_BPS = 500;  // 5%
@@ -46,7 +46,7 @@ const COINGECKO = () => process.env.PRICE_FEED_REFERENCE_URL || "https://api.coi
 export function referencePrices(cg, nowMs = Date.now()) {
   const q = (id) => {
     const v = Number(cg?.[id]?.usd), t = Number(cg?.[id]?.last_updated_at) * 1000;
-    return Number.isFinite(v) && v > 0 && Number.isFinite(t) && nowMs - t <= STALE_MARKET_MS ? v : null;
+    return Number.isFinite(v) && v > 0 && Number.isFinite(t) && t <= nowMs + 30000 && nowMs - t <= STALE_MARKET_MS ? v : null;
   };
   const kda = q("kadena"), eth = q("ethereum"), flux = q("zelcash");
   const out = {};
@@ -110,7 +110,7 @@ export function createPriceFeed({
   getMarket,
   /** CoinGecko's answer for kadena, ethereum and zelcash (the reference) */
   getReference = null,
-  config = autoReleaseConfig(),
+  config = autoReleaseConfig({ ...process.env, AUTO_RELEASE_SECRET: process.env.PRICE_FEED_SECRET || "" }),
   fetchFn = (...a) => globalThis.fetch(...a),
   apis = chainConfig().apis,
   contract = chainConfig().contract,
@@ -137,7 +137,7 @@ export function createPriceFeed({
       const arr = (readings.get(c) || []).filter((x) => t - x.t <= WINDOW_MS);
       const v = ref[c];
       const dex = ["kb-ETH", "FLUX", "kb-USDC"].includes(c) ? marketValue(market, c) : null;
-      if (v && dex && Math.abs(dex - v) / v * 10000 > DEX_MISMATCH_BPS) mismatched.add(c);
+      if (v && ["kb-ETH", "FLUX", "kb-USDC"].includes(c) && (!dex || Math.abs(dex - v) / v * 10000 > DEX_MISMATCH_BPS)) mismatched.add(c);
       if (v) arr.push({ t, v });
       readings.set(c, arr);
     }
@@ -147,7 +147,7 @@ export function createPriceFeed({
   /** The chain's agent and its current prices: { agent, prices: { USDT: { price, atMs } } }, or null before the upgrade. */
   async function readChain(c) {
     const list = currencies[c] || [];
-    const code = `{"agent": (${contract}.get-agent), "prices": [${list.map((cur) => `(try {} (${contract}.get-market-price ${JSON.stringify(cur)}))`).join(" ")}]}`;
+    const code = `{"agent": (${contract}.get-price-agent), "prices": [${list.map((cur) => `(try {} (${contract}.get-market-price ${JSON.stringify(cur)}))`).join(" ")}]}`;
     const ct = Math.floor(now() / 1000);
     const cmd = JSON.stringify({ networkId: config.networkId || "mainnet01", payload: { exec: { code, data: {} } }, signers: [], meta: { chainId: String(c), sender: "", gasLimit: 150000, gasPrice: 1e-8, ttl: 600, creationTime: ct }, nonce: `feed-read-${ct}-${Math.random()}` });
     const body = JSON.stringify({ cmd, hash: blakeHash(cmd), sigs: [] });
@@ -197,7 +197,7 @@ export function createPriceFeed({
     for (const base of apis) {
       try {
         const r = await timed(chainUrl(base, c, "send"), { method: "POST", headers: { "Content-Type": "application/json" }, body: tx.body });
-        if (r.ok) return true;
+        if (r.ok && (await r.json()).requestKeys?.[0] === tx.hash) return true;
         lastErr = `HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`;
       } catch (e) { lastErr = String(e.message || e); }
     }
@@ -208,7 +208,9 @@ export function createPriceFeed({
   async function round() {
     if (!config.enabled) return { skipped: "no agent key" };
     const [ref, market] = await Promise.all([reference().catch((e) => { log.warn?.("[price-feed] reference:", e.message); return null; }), getMarket ? getMarket().catch(() => null) : null]);
-    if (ref) record(referencePrices(ref, now()), market);
+    if (!ref) return { skipped: "reference unavailable" };
+    const current = referencePrices(ref, now());
+    record(current, market);
     const out = {};
     for (const c of Object.keys(currencies)) {
       try {
@@ -217,13 +219,13 @@ export function createPriceFeed({
         if (onChain.agent !== config.agent) { out[c] = "the contract names another agent"; continue; }
         const updates = [];
         for (const cur of currencies[c]) {
-          const p = nextPrice(onChain.prices[cur], target(cur), now());
+          const p = nextPrice(onChain.prices[cur], current[cur] ? target(cur) : null, now());
           if (p) updates.push([cur, p]);
         }
         if (!updates.length) { out[c] = mismatched.size ? `held back (DEX and reference disagree: ${[...mismatched].join(", ")})` : "up to date"; continue; }
         const tx = buildTx(c, updates);
         await send(c, tx);
-        status[c] = { lastSentAt: new Date(now()).toISOString(), requestKey: tx.hash, prices: Object.fromEntries(updates), lastError: null };
+        status[c] = { lastSentAt: new Date(now()).toISOString(), requestKey: tx.hash, submittedPrices: Object.fromEntries(updates), lastError: null };
         out[c] = Object.fromEntries(updates);
       } catch (e) {
         status[c] = { ...(status[c] || {}), lastError: String(e.message || e).slice(0, 200) };

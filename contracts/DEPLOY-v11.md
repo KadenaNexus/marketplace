@@ -94,44 +94,23 @@ After deploying, the module hashes must be: escrow `pIbMOO3bUcA-XA0xMpSw0jc0j9x6
 
 ## Upgrade 3 (revision 4, 2026-11-30): market-price pools
 
-File: `contracts/deploy/upgrade-v11-rev4.pact`, built by `node contracts/deploy/build-upgrade-rev4.mjs` (it fills in the
-first market prices from the Marketplace's price API; build it again if the file is more than a day old). Mainnet dry
-run on both chains: success, about 66,000 gas; after it, a market-price pool takes at the market price and the rest of
-the contract is unchanged. Open pools and trades are untouched; every existing pool stays fixed-price.
+Generate the exact payload with `node contracts/deploy/build-upgrade-rev4.mjs`. It creates three new tables and
+leaves existing pools, trades, vaults and release-agent configuration in place.
 
-What it adds:
-- **Market-price pools:** a pool can follow the market ("market price +1%"). The price is set when a trade starts and
-  saved in the trade, so both sides know the exact amount for the whole payment window. `set-pricing` (creator).
-- **The price feed:** the release agent writes the KDA price of each currency on chain (`set-market-price`), at most
-  once every 30 s, by at most 10% per update and at most 25% from the hour's starting price, so even a stolen agent key
-  cannot walk a price far quickly. A take is refused if the price is older than 5 minutes. Governance can set a price
-  directly (`set-market-price-gov`); the upgrade does that once for every currency. The server takes its prices from
-  CoinGecko (KDA/USD, ETH/USD, FLUX/USD), never from a DEX pool someone could push, and holds a currency back when
-  Mercatus disagrees by more than 5%. BRO has no outside price, so BRO pools stay fixed-price.
-- **Limits:** the creator can set a worst price (a sell pool never sells below it, a buy pool never pays above it), and
-  the taker sends a worst price with the take (the site allows 1%).
-- **Instant swaps:** the buyer's payment is now a maximum; only what is due (rounded up, for the seller) is transferred.
-- **Chain 2 gets the agent** (`k:0e9b8dc7…28b3`) so it can feed chain 2's prices. Chain 2 pools are instant swaps,
-  which no agent releases.
+1. On each chain, verify the current module hash is `pIbMOO3bUcA-XA0xMpSw0jc0j9x6JrCmQPdJMw49FYg` and the
+   governance keyset is unchanged. Preview the exact payload with the existing governance keys, then check the proposed revision 4
+   hash matches on chains 1 and 2. Repeat the migration preview after any change to the payload.
+2. After the migration, fund a separate price-only account for gas. Governance calls `set-price-agent` with that account
+   and `set-market-price-gov` with independently verified fresh prices for USDT, USDC and FLUX on chain 1, and
+   kb-USDC, kb-USDT and kb-ETH on chain 2. Leave BRO fixed. Market pricing remains unavailable until seeded.
+3. Configure `PRICE_FEED_SECRET` for the price-only account, separately from `AUTO_RELEASE_SECRET`. Check the actual
+   prices and request results on the nodes. The status API labels queued updates as submitted.
+4. Compare existing vault addresses and run an existing fixed take, an open-trade settlement, a vault withdrawal
+   and a sponsored market take against the upgraded state before inviting buyers.
 
-After deploying, the module hash must be `1p7ryUD6JvYNUF_NaMdpFrno8JurBQYYXdBWU-SvHLg` on both chains (revision 3 was
-`pIbMOO3bUcA-XA0xMpSw0jc0j9x6JrCmQPdJMw49FYg`).
-
-1. **Deploy on chain 1, then chain 2**, like revision 3: paste the whole `upgrade-v11-rev4.pact` in Chainweaver →
-   Contracts → Deploy; chain 1 (then 2); gas payer `k:18368d2e…004e`; **gas limit 100000**; gas price 0.00000001;
-   keyset `gov-keyset` with both governance keys, keys-all; both signers ticked, unrestricted. Preview must say
-   **Write succeeded**. Submit and keep the request key.
-2. **Give the agent KDA on chain 2** for its price updates (it has no account there yet): send **0.5 KDA** to
-   `k:0e9b8dc7443dfd5c83507ff4b2aad3df4ef3b32e7c0cb269ae9dae00b77f28b3` on **chain 2** (Chainweaver Transfer, or Linx).
-   On chain 1 it has about 1 KDA; top it up to 2 KDA there too. The feed costs about 0.03 KDA a day per chain.
-3. **Merge the pull request.** The server starts the price feed on its own (it needs nothing new: it uses the agent
-   key auto-release already has). Within a couple of minutes `GET https://marketplace.kadena.ws/api/v11/price-feed`
-   shows both chains updated.
-4. **Tell me the request keys.** I check the hashes, the prices on both chains and a dry-run take, and copy the file
-   to `deployed/`.
-
-Turning it off: `PRICE_FEED=off` on the server stops the feed; market-price takes then stop after 5 minutes and fixed
-pools keep working. Pool creators can switch back to a fixed price in Manage at any time.
+Price updates are limited to 10% per update, one per 30 seconds per currency, 25% per rolling anchor period,
+and 50% from the last governance reference. Re-anchor only after independently checking the quote. To revoke
+the price key, governance calls `set-price-agent ""` on each chain. `PRICE_FEED=off` stops the server loop.
 
 ## Before you start
 
