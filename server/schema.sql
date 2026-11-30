@@ -481,3 +481,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_auto_release_watch_amount ON auto_release_w
 -- all rows (open or closed) of one address: offsets used in the last 48 hours are not drawn again, and a payment
 -- that also fits a closed trade's window is left to the manual flow (server/autoRelease.js)
 CREATE INDEX IF NOT EXISTS idx_auto_release_watch_address ON auto_release_watch(network, address_key);
+
+-- Price guard (server/priceGuard.js): the creator of a pool whose price is far from the market confirmed they mean
+-- it ("Keep this price"). Counts only while the pool's price is still `price`, the gap (`pct`, against the creator, at
+-- the time) has not reached the next step, and for PRICE_KEEP_HOURS (24 by default).
+CREATE TABLE IF NOT EXISTS pool_price_acks (
+    pool_id TEXT PRIMARY KEY,
+    price NUMERIC NOT NULL,
+    pct DOUBLE PRECISION,
+    acked_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE pool_price_acks ADD COLUMN IF NOT EXISTS pct DOUBLE PRECISION;

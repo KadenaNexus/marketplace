@@ -30,7 +30,7 @@ export function usePools() {
   const byId = new Map((index.data ?? []).map((p) => [p.poolId, p]));
   const pools: PoolListing[] = (chain.data ?? []).map((p) => {
     const d = byId.get(p.poolId);
-    return { ...p, networks: d?.networks ?? [], notes: d?.notes ?? "", hidden: d?.hidden ?? false };
+    return { ...p, networks: d?.networks ?? [], notes: d?.notes ?? "", hidden: d?.hidden ?? false, priceGuard: d?.priceGuard ?? null };
   });
   return { pools, isLoading: chain.isLoading, error: chain.error, refetch: chain.refetch, indexKnown: index.data !== null && index.data !== undefined };
 }

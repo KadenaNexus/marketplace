@@ -13,6 +13,7 @@ import { NEW_TRADER_TRADES, isNewTrader } from "@/lib/trust";
 import { formatFiat, cn } from "@/lib/utils";
 import { Gift, Lock, Radar, Settings2, Zap } from "lucide-react";
 import { ShareButton, poolShareItem } from "../Share";
+import { PriceGuardNote, RenewPoolButton, expiresSoon } from "./PoolGuard";
 
 export const kdaAmount = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
 export const isExpired = (p: { expiresAt?: string }) => !!p.expiresAt && Date.parse(p.expiresAt) <= Date.now();
@@ -83,7 +84,10 @@ export function PoolCard({ pool: p, profileMap, ratingSummaryMap, completedMap, 
       {closed ? (
         <p className="mt-2 rounded-lg bg-muted p-2.5 text-sm text-muted-foreground">Closed. {p.locked > 0 ? "Open trades continue until they finish." : "Nothing is locked."}</p>
       ) : expired ? (
-        <p className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 text-sm">Expired: nobody can take from it any more.{mine ? " Close it to get the unsold KDA back." : ""}</p>
+        <div className="mt-2 space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 text-sm">
+          <p>Expired: nobody can take from it any more.{mine ? (p.priceGuard ? " Update the price to renew it, or close it to get the unsold KDA back." : " Renew it, or close it to get the unsold KDA back.") : ""}</p>
+          {mine && <RenewPoolButton pool={p} />}
+        </div>
       ) : p.hidden && mine ? (
         <p className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 text-sm">Hidden from the market by the Marketplace. Open trades continue; close it or contact support.</p>
       ) : noAddress ? (
@@ -93,6 +97,13 @@ export function PoolCard({ pool: p, profileMap, ratingSummaryMap, completedMap, 
       ) : mine && !takeable ? (
         <p className="mt-2 rounded-lg bg-muted p-2.5 text-sm text-muted-foreground">{p.available > 0 ? `Less than the minimum (${kdaAmount(p.min)} KDA) is left, so it is not in the market. Top it up or close it.` : "Sold out. Top it up or close it."}</p>
       ) : null}
+      {mine && !closed && <PriceGuardNote pool={p} onManage={onManage} />}
+      {mine && !closed && !expired && expiresSoon(p) && !p.priceGuard && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted p-2.5 text-sm">
+          <span>Expires {new Date(p.expiresAt!).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" })}.</span>
+          <RenewPoolButton pool={p} />
+        </div>
+      )}
       {p.notes && !mine && <p className="mt-2 text-sm italic text-muted-foreground">“{p.notes}”</p>}
 
       <div className="mt-3 flex flex-wrap gap-1.5 text-xs">

@@ -106,8 +106,12 @@ export const PAY_WINDOWS: readonly { seconds: number; label: string }[] = [
 export const DEFAULT_PAY_WINDOW = 1800;
 export const windowLabel = (seconds: number): string => PAY_WINDOWS.find((w) => w.seconds === seconds)?.label ?? (seconds >= 3600 ? `${Math.round(seconds / 360) / 10} h` : `${Math.round(seconds / 60)} min`);
 /** Optional pool expiry choices (days; 0 = none). */
+/**
+ * How long a v11 pool stays takeable. Every pool expires: a forgotten pool keeps its price while the market moves,
+ * and an old price can be taken against its creator. The creator is reminded a day before and can renew.
+ */
+export const DEFAULT_EXPIRY_DAYS = 1;
 export const EXPIRY_DAYS: readonly { days: number; label: string }[] = [
-  { days: 0, label: "No expiry" },
   { days: 1, label: "1 day" },
   { days: 3, label: "3 days" },
   { days: 7, label: "7 days" },

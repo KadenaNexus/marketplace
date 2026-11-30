@@ -12,13 +12,14 @@ import "dotenv/config";
 import { registerAlertRoutes, startAlertWatcher } from "./alerts.js";
 import { createMarket, registerMarketRoutes } from "./market.js";
 import { registerTrustRoutes, recheckCompletedOffers, ratingSummaries } from "./trust.js";
-import { registerOfferModerationRoutes, startPoolExpiryWatcher, expiryDays } from "./offerModeration.js";
+import { registerOfferModerationRoutes, startPoolExpiryWatcher, expiryDays, fetchOpenPools } from "./offerModeration.js";
 import { registerCompletedFeedRoutes, completedItem } from "./completedFeed.js";
 import { registerTradeEmailRoutes, emailNotification } from "./tradeEmails.js";
 import { registerNotificationRoutes, startNotificationWatcher, notifyMessage, notifyTradeChangeSoon, notify, onNotificationCreated, onTradeCompleted } from "./notifications.js";
 import { registerTradeTxRoutes, startTradeTxWatcher } from "./tradeTxs.js";
 import { registerPayoutRoutes, readEscrowFromChain, sidesOf } from "./payout.js";
 import { registerPoolRoutes } from "./pools.js";
+import { startPriceGuardWatcher } from "./priceGuard.js";
 import { createAutoRelease, registerAutoReleaseRoutes, startAutoReleaseWatcher } from "./autoRelease.js";
 import { fetchChain, readTradeWithPool } from "./chain.js";
 import { createChainCache } from "./trust.js";
@@ -347,7 +348,7 @@ registerTrustRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAu
 registerOfferModerationRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a) });
 registerPayoutRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a) });
 // escrow v11 pools: the market list and the per-pool payment details (server/pools.js)
-registerPoolRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a), chain: chainCache });
+registerPoolRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a), chain: chainCache, getMarket });
 registerShareRoutes(app, { getPool: () => pool, getMarket });
 // auto-release of USDT/USDC trades by the platform's release agent (off unless AUTO_RELEASE_SECRET is set)
 const autoRelease = createAutoRelease({ getPool: () => pool, chain: chainCache, onChange: (offerId, status) => { io.emit("trade-changed", { offerId }); if (status === "released") notifyTradeChangeSoon(); } });
@@ -2524,6 +2525,8 @@ async function start() {
     startTradeTxWatcher(() => pool, 15000, (x) => onTradeStepSettled(x));
     // v11 pools expire on the chain; the server only reminds the creator a day before
     startPoolExpiryWatcher(() => pool);
+    // a pool whose price drifted against its creator: bell, push and email (server/priceGuard.js)
+    startPriceGuardWatcher(() => pool, { fetchPools: fetchOpenPools, getMarket });
     startAutoReleaseWatcher(autoRelease);
     // once: drop rating registrations from before they were checked against the chain (kept in *_removed)
     setTimeout(() => recheckCompletedOffers(pool)
