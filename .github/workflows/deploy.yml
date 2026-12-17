@@ -75,6 +75,8 @@ jobs:
         run: npm run test:share
       - name: Price guard tests
         run: npm run test:price-guard
+      - name: Price feed tests
+        run: npm run test:price-feed
   deploy:
     name: deploy
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

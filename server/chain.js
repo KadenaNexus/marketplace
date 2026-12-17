@@ -53,7 +53,14 @@ export function toPool(id, o = {}, chain = "1") {
     price: pactNumber(o.price), currency: String(o.currency ?? ""), token: String(o.token ?? ""),
     payWindow: pactNumber(o["pay-window"]), expiresAt: pactTime(o["expires-at"]), agent: String(o.agent ?? ""),
     state: o.state === "CLOSED" ? "CLOSED" : "OPEN", createdAt: pactTime(o["created-at"]), takes: pactNumber(o.takes),
+    pricing: FIXED_PRICING,
   };
+}
+/** How a pool is priced (contract revision 4): FIXED (its own price) or MARKET (market × (1 + margin), within `limit`). */
+export const FIXED_PRICING = Object.freeze({ mode: "FIXED", marginBps: 0, limit: 0 });
+export function toPricing(p) {
+  if (!p || p.mode !== "MARKET") return FIXED_PRICING;
+  return { mode: "MARKET", marginBps: pactNumber(p["margin-bps"]), limit: pactNumber(p.limit) };
 }
 export function toTrade(id, t = {}, chain = "1") {
   return {
@@ -110,6 +117,13 @@ async function fetchOneChain(chain, opts) {
   const rawTrades = await pactLocal(`(map (lambda (k) {"id": k, "t": (${M}.get-trade k)}) (${M}.list-trade-ids))`, o);
   const rawConfig = await pactLocal(`(${M}.get-config)`, o);
   const pools = (rawPools || []).map((x) => toPool(x.id, x.o, chain));
+  // market pricing of the open pools (revision 4); a contract without it yet leaves every pool fixed
+  if (pools.length) {
+    try {
+      const pr = await pactLocal(`(map (lambda (k) (${M}.get-pricing k)) [${pools.map((p) => q(parseRef(p.poolId).id)).join(" ")}])`, o);
+      (pr || []).forEach((x, i) => { pools[i].pricing = toPricing(x); });
+    } catch (e) { if (!isPactError(e)) throw e; } // no market pricing in this contract (yet): the pools stay fixed
+  }
   const trades = (rawTrades || []).map((x) => toTrade(x.id, x.t, chain));
   const known = new Set(pools.map((p) => p.poolId));
   const missing = [...new Set(trades.map((t) => t.poolId).filter((id) => id && !known.has(id)))].map((ref) => parseRef(ref).id);
@@ -145,8 +159,13 @@ export const configFor = (c, chain) => c?.configs?.[chain] ?? c?.config ?? toCon
 /** A pool by reference ("2:pool-…" or a chain-1 id). null when there is no such pool. */
 export async function readPool(ref, opts) {
   const { chain, id } = parseRef(ref);
-  try { return toPool(id, await pactLocal(`(${chainConfig().contract}.get-offer ${q(id)})`, { ...opts, chain }), chain); }
+  let p;
+  try { p = toPool(id, await pactLocal(`(${chainConfig().contract}.get-offer ${q(id)})`, { ...opts, chain }), chain); }
   catch (e) { if (isAbsent(e)) return null; throw e; }
+  // market pricing (revision 4); a contract without it leaves the pool fixed
+  try { p.pricing = toPricing(await pactLocal(`(${chainConfig().contract}.get-pricing ${q(id)})`, { ...opts, chain })); }
+  catch (e) { if (!isPactError(e)) throw e; }
+  return p;
 }
 export async function readTrade(ref, opts) {
   const { chain, id } = parseRef(ref);

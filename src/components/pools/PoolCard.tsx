@@ -18,7 +18,7 @@ import { PriceGuardNote, RenewPoolButton, expiresSoon } from "./PoolGuard";
 export const kdaAmount = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
 export const isExpired = (p: { expiresAt?: string }) => !!p.expiresAt && Date.parse(p.expiresAt) <= Date.now();
 /** Something is left to take: open, not expired, and at least the minimum is still available. */
-export const isTakeable = (p: PoolListing) => p.state === "OPEN" && !isExpired(p) && p.available >= p.min && p.available > 0;
+export const isTakeable = (p: PoolListing) => p.state === "OPEN" && !isExpired(p) && p.available >= p.min && p.available > 0 && !p.pausedReason;
 
 interface PoolCardProps {
   pool: PoolListing;
@@ -67,7 +67,11 @@ export function PoolCard({ pool: p, profileMap, ratingSummaryMap, completedMap, 
         ) : (
           <p className="shrink-0 text-right text-sm text-muted-foreground">
             <span className="font-mono text-foreground">{formatFiat(p.price, p.currency)}</span> {p.currency} / KDA
-            {!instant && <MarketTag price={p.price} currency="USD" className="flex justify-end" />}
+            {p.pricing?.mode === "MARKET" ? (
+              <span className="flex justify-end text-xs font-medium text-primary" title="Follows the market: the price is set when a trade starts">
+                Market price{p.pricing.marginBps ? ` ${p.pricing.marginBps > 0 ? "+" : "−"}${Math.abs(p.pricing.marginBps) / 100}%` : ""}
+              </span>
+            ) : !instant && <MarketTag price={p.price} currency="USD" className="flex justify-end" />}
           </p>
         )}
       </div>
@@ -83,6 +87,8 @@ export function PoolCard({ pool: p, profileMap, ratingSummaryMap, completedMap, 
       )}
       {closed ? (
         <p className="mt-2 rounded-lg bg-muted p-2.5 text-sm text-muted-foreground">Closed. {p.locked > 0 ? "Open trades continue until they finish." : "Nothing is locked."}</p>
+      ) : p.pausedReason ? (
+        <p className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 text-sm">{p.pausedReason}{mine && p.pricing?.limit ? " Change the limit in Manage if you want it to trade." : ""}</p>
       ) : expired ? (
         <div className="mt-2 space-y-2 rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 text-sm">
           <p>Expired: nobody can take from it any more.{mine ? (p.priceGuard ? " Update the price to renew it, or close it to get the unsold KDA back." : " Renew it, or close it to get the unsold KDA back.") : ""}</p>
@@ -139,7 +145,7 @@ export function PoolCard({ pool: p, profileMap, ratingSummaryMap, completedMap, 
           </Button>
         ) : (
           <Button className="h-12 flex-1 text-base" disabled={!takeable} onClick={() => onTake(p)}>
-            {takeable ? action : closed ? "Closed" : expired ? "Expired" : noAddress ? "No address yet" : "Nothing left"}
+            {takeable ? action : closed ? "Closed" : expired ? "Expired" : p.pausedReason ? "Paused" : noAddress ? "No address yet" : "Nothing left"}
           </Button>
         )}
         {!closed && !expired && <ShareButton item={poolShareItem(p)} iconOnly />}

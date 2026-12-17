@@ -41,6 +41,7 @@ export function marketRef(p, market) {
  * receives `price` per KDA, so below market costs them.
  */
 export function againstCreatorPct(p, market) {
+  if (p.pricing?.mode === "MARKET") return null; // follows the market (contract revision 4): its price is set at each take
   const ref = marketRef(p, market);
   if (!ref) return null;
   const pct = p.side === "BUY" ? ((p.price - ref) / ref) * 100 : p.side === "SELL" ? ((ref - p.price) / ref) * 100 : 0;

@@ -45,10 +45,16 @@ export function describePool(p, { networks = [], username = "", marketPrice = nu
   const verb = p.side === "SELL" ? "Selling" : "Buying";
   const nets = networks.length ? ` on ${networks.map((n) => n.split(":")[1]).join(" or ")}` : "";
   const how = instant ? " · instant swap" : p.agent ? " · auto-release" : "";
-  const note = marketNote(Number(p.price), marketPrice, when);
+  // a market-price pool (contract revision 4): its price is set when a trade starts
+  const m = p.pricing?.mode === "MARKET" ? p.pricing : null;
+  const margin = m && m.marginBps ? ` ${m.marginBps > 0 ? "+" : "−"}${Math.abs(m.marginBps) / 100}%` : "";
+  const priceText = m
+    ? `Market price${margin}${marketPrice ? ` (about ${price(marketPrice * (1 + m.marginBps / 10000))} ${p.currency} per KDA now)` : ""}`
+    : `${price(p.price)} ${p.currency} per KDA`;
+  const note = m ? "" : marketNote(Number(p.price), marketPrice, when);
   return {
     title: `${verb} ${kda(p.available)} KDA for ${p.currency}${by}`,
-    description: `${price(p.price)} ${p.currency} per KDA${note ? ` (${note})` : ""}${nets} · ${kda(p.min)}–${kda(p.max)} KDA per trade${how} · ${escrowNote(p.side)}.`,
+    description: `${priceText}${note ? ` (${note})` : ""}${nets} · ${kda(p.min)}–${kda(p.max)} KDA per trade${how} · ${escrowNote(p.side)}.`,
   };
 }
 
