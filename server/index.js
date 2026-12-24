@@ -20,6 +20,7 @@ import { registerTradeTxRoutes, startTradeTxWatcher } from "./tradeTxs.js";
 import { registerPayoutRoutes, readEscrowFromChain, sidesOf } from "./payout.js";
 import { registerPoolRoutes } from "./pools.js";
 import { startPriceGuardWatcher } from "./priceGuard.js";
+import { createPriceFeed, registerPriceFeedRoutes, startPriceFeed } from "./priceFeed.js";
 import { createAutoRelease, registerAutoReleaseRoutes, startAutoReleaseWatcher } from "./autoRelease.js";
 import { fetchChain, readTradeWithPool } from "./chain.js";
 import { createChainCache } from "./trust.js";
@@ -350,6 +351,9 @@ registerPayoutRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireA
 // escrow v11 pools: the market list and the per-pool payment details (server/pools.js)
 registerPoolRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a), chain: chainCache, getMarket });
 registerShareRoutes(app, { getPool: () => pool, getMarket });
+// the agent writes the market price of each pool currency on chain, for market-price pools (server/priceFeed.js)
+const priceFeed = createPriceFeed({ getMarket });
+registerPriceFeedRoutes(app, priceFeed);
 // auto-release of USDT/USDC trades by the platform's release agent (off unless AUTO_RELEASE_SECRET is set)
 const autoRelease = createAutoRelease({ getPool: () => pool, chain: chainCache, onChange: (offerId, status) => { io.emit("trade-changed", { offerId }); if (status === "released") notifyTradeChangeSoon(); } });
 registerAutoReleaseRoutes(app, { getPool: () => pool, requireAuth: (...a) => requireAuth(...a), sendAuthError: (...a) => sendAuthError(...a), auto: autoRelease });
@@ -2528,6 +2532,7 @@ async function start() {
     // a pool whose price drifted against its creator: bell, push and email (server/priceGuard.js)
     startPriceGuardWatcher(() => pool, { fetchPools: fetchOpenPools, getMarket });
     startAutoReleaseWatcher(autoRelease);
+    startPriceFeed(priceFeed);
     // once: drop rating registrations from before they were checked against the chain (kept in *_removed)
     setTimeout(() => recheckCompletedOffers(pool)
       .then((r) => { if (!r.skipped) console.log("[trust] rating registrations re-checked:", JSON.stringify(r)); })

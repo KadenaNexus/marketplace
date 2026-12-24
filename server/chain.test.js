@@ -38,6 +38,8 @@ const trades2 = {
 const config2 = { ...config, "t-release": { int: 7200 } };
 const tables = { "1": { offers, trades, config }, "2": { offers: offers2, trades: trades2, config: config2 } };
 let chain2Missing = false; // chain 2 before the contract is deployed there
+// market pricing (revision 4): pool-2 on chain 1 follows the market; chain 2's node has no pricing yet
+const pricing = { "1": { "pool-2": { mode: "MARKET", "margin-bps": { int: 100 }, limit: 0.0045 } } };
 
 /** Evaluate the handful of Pact expressions the reader sends, against one chain's tables. */
 function evalPact(code, chain = "1") {
@@ -49,6 +51,12 @@ function evalPact(code, chain = "1") {
   try {
     if (code === `(${M}.get-config)`) return ok(config);
     let m;
+    const fixed = { mode: "FIXED", "margin-bps": { int: 0 }, limit: 0 };
+    if (code.includes(".get-pricing")) {
+      if (!pricing[chain]) return fail(`Module ${M} has no such member: get-pricing`);
+      const ids = [...code.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+      return code.startsWith("(map") ? ok(ids.map((id) => pricing[chain][id] ?? fixed)) : ok(pricing[chain][ids[0]] ?? fixed);
+    }
     if (code.includes(`(${M}.list-offer-ids)`)) return ok(Object.keys(offers).filter((k) => offers[k].state === "OPEN").map((id) => ({ id, o: offers[id] })));
     if (code.includes(`(${M}.list-trade-ids)`)) return ok(Object.keys(trades).map((id) => ({ id, t: trades[id] })));
     if ((m = code.match(/^\(map \(lambda \(k\) \{"id": k, "o": \(.*\.get-offer k\)\}\) \[(.*)\]\)$/))) return ok(JSON.parse(`[${m[1].replace(/" "/g, '","')}]`).map((id) => ({ id, o: get(offers, id) })));
@@ -121,9 +129,12 @@ test("fetchChain: open pools, every trade, the config, and the closed pools that
   assert.deepEqual(c.trades.map((t) => t.tradeId), ["trade-1", "trade-2", "trade-3", "2:trade-1"]);
   assert.deepEqual(c.config, { arbiter: ARB, tRelease: 1800, feeBps: 0, feeAccount: ARB, paused: false, agent: AGENT });
   assert.deepEqual([c.configs["1"].tRelease, c.configs["2"].tRelease, configFor(c, "2").tRelease], [1800, 7200, 7200], "each chain has its own config row");
-  assert.equal(calls.length, 7, "chain 1: pools, trades, config, the missing pools; chain 2: pools, trades, config");
-  assert.match(calls[3], /\["pool-closed"\]/);
-  assert.ok(calls.slice(4).every((x) => x.startsWith("[2] ")), "chain 2 is read on chain 2");
+  assert.equal(calls.length, 9, "chain 1: pools, trades, config, their pricing, the missing pools; chain 2: pools, trades, config, pricing");
+  assert.match(calls[3], /get-pricing/, "market pricing of the open pools (revision 4)");
+  assert.deepEqual(c.pools.map((p) => p.pricing.mode), ["FIXED", "MARKET", "FIXED", "FIXED"], "pool-2 follows the market; chain 2 (no pricing yet) stays fixed");
+  assert.deepEqual(c.pools[1].pricing, { mode: "MARKET", marginBps: 100, limit: 0.0045 });
+  assert.match(calls[4], /\["pool-closed"\]/);
+  assert.ok(calls.slice(5).every((x) => x.startsWith("[2] ")), "chain 2 is read on chain 2");
   const legacy = c.trades.map((t) => tradeAsLegacyEscrow(t, poolsById(c.pools), c.config.arbiter));
   assert.equal(legacy[2].creator, S, "the closed pool's creator is known");
   assert.equal(legacy[2].agent, ARB);

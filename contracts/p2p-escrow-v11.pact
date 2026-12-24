@@ -12,6 +12,17 @@
 ;;   - Reputation is kept here; the site combines it with v10 history. No dependency on v10, so
 ;;     the same code deploys on any chain.
 ;;
+;; Market price (revision 4)
+;;   - A pool can follow the market instead of keeping a fixed price: "market price plus or minus a margin". The
+;;     price is worked out when a trade starts (take) and saved in the trade, so both sides know the exact amount
+;;     for the whole payment window.
+;;   - The market price per currency is written on chain by the platform's agent (the same account that releases
+;;     auto-release trades), at most once per MIN_UPDATE_S and by at most MAX_JUMP_BPS per update. A take is refused
+;;     when the price is older than PRICE_FRESH_S. Governance can set a price directly (first price, recovery).
+;;   - The pool's creator can set a worst price (a SELL pool never sells below it, a BUY pool never pays above it),
+;;     and the taker can send "worst-price" in the transaction data (never pay more / receive less than that).
+;;   - Pools without a pricing row keep their fixed price, exactly as before.
+;;
 ;; Money paths (the only places KDA moves)
 ;;   create-offer (SELL)  creator        -> offer vault
 ;;   top-up (SELL)        creator        -> offer vault
@@ -48,6 +59,16 @@
   ;; The station pays a free-take trade's later steps only while they are timely: a dispute after "I paid" up to a
   ;; day past the release window, everything else within the payment window and its grace period.
   (defconst LATE_DISPUTE_S:integer 86400)
+  ;; Market price: a take refuses a price older than this; the agent updates a currency at most this often and by at
+  ;; most this much per update (a bad data point cannot move a price far; a real move takes several updates).
+  (defconst PRICE_FRESH_S:integer 300)
+  (defconst MIN_UPDATE_S:integer 30)
+  (defconst MAX_JUMP_BPS:integer 1000)        ; 10% per update
+  ;; ...and at most this far from the hour's anchor (the price at the start of the current hour of updates), so a
+  ;; misused agent key cannot walk a price far by many small steps; a larger move needs governance (or the next hour).
+  (defconst MAX_BAND_BPS:integer 2500)        ; 25% per hour
+  (defconst ANCHOR_S:integer 3600)
+  (defconst MARGIN_MAX_BPS:integer 5000)      ; a market-price pool's margin: -50% to +50%
 
   ;; --------------------------------------------------------------- capabilities
 
@@ -71,6 +92,8 @@
   ;; Events, for explorers, the site's live feed and agents.
   (defcap OFFER_EVENT (id:string action:string creator:string amount:decimal) @event true)
   (defcap TRADE_EVENT (id:string offer:string state:string seller:string buyer:string amount:decimal) @event true)
+  (defcap MARKET_PRICE (currency:string price:decimal) @event true)
+  (defcap PRICING_EVENT (id:string mode:string margin-bps:integer limit:decimal) @event true)
 
   ;; ------------------------------------------------------------------ schemas
 
@@ -135,6 +158,20 @@
     per-buyer:integer          ; free takes per buyer per UTC day
     max-amount:decimal)        ; largest slice a free take may lock (KDA)
 
+  ;; Market price of one KDA per currency ("USDT", "USDC", "BRO", "kb-ETH", ...), in that currency.
+  (defschema price-row
+    price:decimal
+    at:time
+    anchor:decimal             ; the price the current hour's updates are measured from
+    anchor-at:time
+    reference:decimal)
+
+  ;; How a pool is priced. No row = FIXED (the offer's own price).
+  (defschema pricing-row
+    mode:string                ; FIXED | MARKET
+    margin-bps:integer         ; MARKET: market price × (1 + margin), -5000 to 5000
+    limit:decimal)             ; MARKET: worst price for the creator (SELL: lowest, BUY: highest); 0 = none
+
   (defschema count-row count:integer)          ; "day:YYYY-MM-DD" and "buyer:<account>:YYYY-MM-DD"
   (defschema sponsored-trade-row sponsored:bool)
 
@@ -146,6 +183,10 @@
   (deftable sponsorship:{sponsor-row})
   (deftable sponsor-counts:{count-row})
   (deftable sponsored-trades:{sponsored-trade-row})
+  (deftable market-prices:{price-row})
+  (defschema price-authority-row account:string)
+  (deftable price-authority:{price-authority-row})
+  (deftable pricing:{pricing-row})
 
   ;; --------------------------------------------------------------- governance
 
@@ -163,6 +204,7 @@
   (defun set-agent (agent:string)
     (with-capability (GOVERNANCE)
       (enforce (or (= (length agent) 0) (and (= (take 2 agent) "k:") (= (length agent) 66))) "Agent must be a k: account or empty")
+      (enforce (or (= agent "") (!= agent (get-price-agent))) "Release agent cannot be the price agent")
       (enforce (!= agent (get-arbiter)) "The agent cannot be the arbiter")
       (update config "global" { "agent": agent })))
 
@@ -172,6 +214,7 @@
     (with-capability (GOVERNANCE)
       (enforce (contains (take 2 arbiter) ["k:" "w:"]) "Arbiter must be a k: or w: (multi-signature) account")
       (coin.details arbiter)
+      (enforce (!= arbiter (get-price-agent)) "Arbiter cannot be the price agent")
       (enforce (!= arbiter (get-agent)) "The arbiter cannot be the agent")
       (update config "global" { "arbiter": arbiter })))
 
@@ -208,6 +251,105 @@
       (enforce (and (>= per-buyer 0) (<= per-buyer 100)) "per-buyer must be 0 to 100")
       (enforce (>= max-amount 0.0) "max-amount must not be negative")
       (write sponsorship "global" { "station": station, "daily": daily, "per-buyer": per-buyer, "max-amount": max-amount })))
+
+  ;; ---------------------------------------------------------- market prices
+
+  (defun valid-price-value (price:decimal)
+    (enforce (> price 0.0) "Price must be positive")
+    (enforce (= price (floor price 12)) "Price has more than 12 decimals"))
+
+  ;; The agent's feed. Several currencies are updated with several calls in one transaction.
+  (defun get-price-agent:string ()
+    (with-default-read price-authority "global" { "account": "" } { "account" := account } account))
+
+  (defun set-price-agent (account:string)
+    (with-capability (GOVERNANCE)
+      (enforce (or (= account "") (and (= (take 2 account) "k:") (= (length account) 66))) "Price agent must be a k: account or empty")
+      (enforce (or (= account "") (and (!= account (get-agent)) (!= account (get-arbiter)))) "Price agent must be independent")
+      (write price-authority "global" { "account": account })))
+
+  (defun set-market-price (currency:string price:decimal)
+    (let ((agent (get-price-agent)))
+      (enforce (> (length agent) 0) "No price agent")
+      (with-capability (ACCOUNT_AUTH agent)
+        (valid-price-value price)
+        (with-default-read market-prices currency { "price": 0.0, "at": EPOCH, "anchor": 0.0, "anchor-at": EPOCH, "reference": 0.0 }
+          { "price" := last, "at" := updated, "anchor" := anchor, "anchor-at" := anchor-at, "reference" := reference }
+          (enforce (> last 0.0) (format "No {} price yet: governance sets the first one" [currency]))
+          (enforce (>= (diff-time (now) updated) (dec MIN_UPDATE_S)) "Price updated too recently")
+          (let* ((jump (/ (* (abs (- price last)) 10000.0) last))
+                 (roll (or (<= anchor 0.0) (>= (diff-time (now) anchor-at) (dec ANCHOR_S))))
+                 (base (if roll last anchor))
+                 (base-at (if roll (now) anchor-at))
+                 (band (/ (* (abs (- price base)) 10000.0) base)))
+            (enforce (<= (abs (- price reference)) (* reference 0.5)) "Price exceeds governance reference band")
+            (enforce (<= jump (dec MAX_JUMP_BPS)) "Price moved more than allowed in one update")
+            (enforce (<= band (dec MAX_BAND_BPS)) "Price moved more than allowed in an hour: governance can set it")
+            (update market-prices currency { "price": price, "at": (now), "anchor": base, "anchor-at": base-at })))
+        (emit-event (MARKET_PRICE currency price))
+        price)))
+
+  ;; Governance: the first price of a currency, or a correction. No jump limit.
+  (defun set-market-price-gov (currency:string price:decimal)
+    (with-capability (GOVERNANCE)
+      (enforce (> (length currency) 0) "Currency required")
+      (valid-price-value price)
+      (write market-prices currency { "price": price, "at": (now), "anchor": price, "anchor-at": (now), "reference": price })
+      (emit-event (MARKET_PRICE currency price))
+      price))
+
+  (defun get-market-price:object (currency:string)
+    (read market-prices currency))
+
+  ;; The market price of one KDA in `currency`, refused when it is not fresh.
+  (defun market-price:decimal (currency:string)
+    (with-default-read market-prices currency { "price": 0.0, "at": EPOCH } { "price" := p, "at" := updated }
+      (enforce (> p 0.0) (format "No market price for {}" [currency]))
+      (enforce (<= (diff-time (now) updated) (dec PRICE_FRESH_S)) (format "The {} market price is out of date" [currency]))
+      p))
+
+  (defun get-pricing:object (id:string)
+    (with-default-read pricing id { "mode": "FIXED", "margin-bps": 0, "limit": 0.0 }
+      { "mode" := mode, "margin-bps" := m, "limit" := l }
+      { "mode": mode, "margin-bps": m, "limit": l }))
+
+  ;; The price a take of this offer gets now: the fixed price, or market × (1 + margin) within the creator's limit.
+  (defun effective-price:decimal (id:string)
+    (with-read offers id { "price" := fixed, "currency" := currency, "side" := side }
+      (let ((pr (get-pricing id)))
+        (if (= (at "mode" pr) "FIXED")
+          fixed
+          (let* ((m (market-price currency))
+                 (p (floor (* m (+ 1.0 (/ (dec (at "margin-bps" pr)) 10000.0))) 12))
+                 (limit (at "limit" pr)))
+            (enforce (> p 0.0) "Market price rounds to zero")
+            (if (> limit 0.0)
+              (if (= side "SELL")
+                (enforce (>= p limit) "The market price is below this offer's lowest price")
+                (enforce (<= p limit) "The market price is above this offer's highest price"))
+              true)
+            p)))))
+
+  ;; The taker's own limit, optional, from the transaction data: "worst-price". Taking from a SELL offer the taker
+  ;; pays, so the price must not be above it; taking from a BUY offer the taker receives, so not below it.
+  (defun taker-worst-price:decimal ()
+    (if (contains "worst-price" (read-msg))
+      (let ((w (read-decimal "worst-price"))) (enforce (> w 0.0) "Worst price must be positive") w)
+      0.0))
+  (defun check-worst-price (side:string price:decimal)
+    (let ((w (taker-worst-price)))
+      (if (> w 0.0)
+        (if (= side "SELL")
+          (enforce (<= price w) "The price is above your limit")
+          (enforce (>= price w) "The price is below your limit"))
+        true)))
+
+  (defun check-settlement-limit (id:string side:string amount:decimal due:decimal)
+    (let* ((pr (get-pricing id))
+           (limit (if (= (at "mode" pr) "MARKET") (at "limit" pr) 0.0))
+           (worst (taker-worst-price)))
+      (enforce (or (= limit 0.0) (if (= side "SELL") (>= due (* amount limit)) (<= due (* amount limit)))) "Rounded payment crosses the creator limit")
+      (enforce (or (= worst 0.0) (if (= side "SELL") (<= due (* amount worst)) (>= due (* amount worst)))) "Rounded payment crosses your limit")))
 
   (defun get-config () (read config "global"))
   (defun get-arbiter:string () (at "arbiter" (read config "global")))
@@ -409,11 +551,32 @@
         (enforce (>= price 0.0) "Price cannot be negative")
         (enforce (= price (floor price 12)) "Price has more than 12 decimals")
         (enforce (or (> price 0.0) (and (= side "SELL") (= (length token) 0))) "A free giveaway must be a SELL offer paid outside Kadena")
+        (enforce (or (> price 0.0) (= "FIXED" (at "mode" (get-pricing id)))) "Switch to FIXED before setting a giveaway price")
         (valid-window pay-window)
         (enforce (or (= expires-at EPOCH) (> expires-at (now))) "Expiry must be in the future")
         (valid-agent agent)
         (update offers id { "min": min, "max": max, "price": price, "pay-window": pay-window, "expires-at": expires-at, "agent": agent })
         (emit-event (OFFER_EVENT id "UPDATED" creator 0.0))
+        id)))
+
+  ;; How the pool is priced from now on. FIXED: the offer's price (update-offer changes it). MARKET: the market price
+  ;; plus `margin-bps` (-5000 to 5000), never worse for the creator than `limit` (0 = no limit). Open trades keep
+  ;; the price they started with. Create a market-price pool with create-offer and set-pricing in one transaction.
+  (defun set-pricing (id:string mode:string margin-bps:integer limit:decimal)
+    (with-read offers id { "creator" := creator, "state" := state, "price" := price, "currency" := currency }
+      (with-capability (ACCOUNT_AUTH creator)
+        (enforce (= state "OPEN") "Offer is closed")
+        (enforce (contains mode ["FIXED" "MARKET"]) "Pricing must be FIXED or MARKET")
+        (enforce (and (>= margin-bps (- MARGIN_MAX_BPS)) (<= margin-bps MARGIN_MAX_BPS)) "Margin must be -50% to +50%")
+        (enforce (>= limit 0.0) "Limit cannot be negative")
+        (enforce (= limit (floor limit 12)) "Limit has more than 12 decimals")
+        (if (= mode "MARKET")
+          (let ((x 0))
+            (enforce (> price 0.0) "A giveaway cannot follow the market")
+            (market-price currency))   ; this currency has a fresh market price
+          (enforce (and (= margin-bps 0) (= limit 0.0)) "A fixed price has no margin or limit"))
+        (write pricing id { "mode": mode, "margin-bps": margin-bps, "limit": limit })
+        (emit-event (PRICING_EVENT id mode margin-bps limit))
         id)))
 
   ;; Closing returns the unsold KDA. Open trades continue and settle on their own.
@@ -446,7 +609,9 @@
       (valid-amount amount "Amount")
       (enforce (>= amount min) "Below the minimum for this offer")
       (enforce (<= amount max) "Above the maximum for this offer")
-      (enforce (<= amount available) "Not enough left in this offer")))
+      (enforce (<= amount available) "Not enough left in this offer")
+      ;; a market-price offer needs a fresh price within the creator's limit (also checked by the gas station first)
+      (if (> (at "price" (read offers offer-id)) 0.0) (effective-price offer-id) 0.0)))
 
   (defun new-trade-id (trade-id:string)
     (enforce (and (> (length trade-id) 0) (<= (length trade-id) 128)) "Invalid trade id")
@@ -517,8 +682,11 @@
                (seller   (if sell creator taker))
                (buyer    (if sell taker creator))
                (giveaway (= price 0.0))
+               (price    (if giveaway 0.0 (effective-price offer-id))) ; fixed, or the market price now
+               (checked  (check-worst-price side price))
                (fee      (if giveaway 0.0 (fee-for amount)))
                (vault    (trade-vault trade-id)))
+          (check-settlement-limit offer-id side amount (pay-amount-for amount price))
           (if sell
             (with-capability (OFFER_VAULT offer-id)
               (let ((pool (offer-vault offer-id)))
@@ -551,9 +719,10 @@
           (emit-event (TRADE_EVENT trade-id offer-id (if giveaway "COMPLETED" "FUNDED") seller buyer amount))
           trade-id)))))
 
-  ;; Instant swap: the buyer pays `pay` of the token and receives the KDA in one transaction.
-  ;; `pay` must cover amount * price (rounded to the token's precision) and not exceed it rounded up; the buyer
-  ;; signs the token's TRANSFER capability (buyer -> seller, pay), so the site computes `pay` and the chain checks it.
+  ;; Instant swap: the buyer pays amount * price of the token (rounded up to the token's precision, "due") and receives
+  ;; the KDA in one transaction. `pay` is the most the buyer agrees to pay: it must cover what is due, and only what is
+  ;; due is transferred (a market-price pool's price is set at this moment, so the buyer signs a little headroom).
+  ;; The buyer signs the token's TRANSFER capability (buyer -> seller, pay).
   ;; The token module is outside code chosen by the seller, so INTERNAL is not held while it runs: a token that
   ;; calls back into this module cannot reach the money-moving helpers.
   (defun take-and-settle (trade-id:string offer-id:string taker:string amount:decimal token:module{fungible-v2} pay:decimal)
@@ -570,25 +739,28 @@
         (enforce (= (format "{}" [token]) token-name) "Wrong token module for this offer")
         (enforce (token-approved token-name) "This token is no longer approved for instant swaps")
         (let* ((agent (if (= agent (get-agent)) agent ""))
+               (price (effective-price offer-id))             ; fixed, or the market price now
+               (checked (check-worst-price side price))
                (fee  (fee-for amount))
                (prec (token::precision))
-               (due  (round (* amount price) prec))
+               ;; rounded up, in the seller's favor (the client pays the same rounded-up amount for a fixed price)
+               (due  (ceiling (* amount price) prec))
                (net  (- amount fee))
                (pool (offer-vault offer-id)))
+          (check-settlement-limit offer-id side amount due)
           (enforce (> due 0.0) "Payment rounds to zero")
           (enforce (= pay (floor pay prec)) "Payment has too many decimals for this token")
           (enforce (>= pay due) (format "Payment must be at least {} {}" [due currency]))
-          (enforce (<= pay (ceiling (* amount price) prec)) (format "Payment is more than the {} {} due" [due currency]))
-          ;; the trade and the pool's new balance are written before any token code runs, so a token that calls
+          ;; the trade and the pool's new balance are written before the token transfer runs, so a token that calls
           ;; back into this module sees the pool as it will be
           (insert trades trade-id
             { "offer": offer-id, "seller": creator, "buyer": taker, "amount": amount
             , "price": price, "currency": currency, "token": token-name
-            , "pay-amount": pay, "fee": fee, "pay-window": pay-window, "agent": agent
+            , "pay-amount": due, "fee": fee, "pay-window": pay-window, "agent": agent
             , "state": "COMPLETED", "funded-at": (now), "paid-at": (now), "closed-at": (now) })
           (update offers offer-id { "available": (- available amount), "takes": (+ takes 1) })
-          ;; token: buyer -> seller
-          (token::transfer taker creator pay)
+          ;; token: buyer -> seller, what is due (at most `pay`)
+          (token::transfer taker creator due)
           ;; KDA: pool -> buyer (and fee)
           (with-capability (OFFER_VAULT offer-id)
             (with-read config "global" { "fee-account" := fee-account }
